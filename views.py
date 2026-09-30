@@ -36,7 +36,7 @@ ROLE_OPTIONS = ["딜러", "서포터"]
 ROLE_EMOJI = {"딜러": "⚔️", "서포터": "🛡️"}
 
 # 숙련도: 참가자들이 그 레이드 공략에 얼마나 익숙한지를 나타냅니다.
-SKILL_LEVELS = ["숙련", "반숙", "트라이"]
+SKILL_LEVELS = ["숙련", "반숙", "클경", "트라이"]
 
 
 def is_verified(member: discord.abc.User) -> bool:
@@ -224,7 +224,7 @@ class SkillLevelSelect(discord.ui.Select):
     def __init__(self) -> None:
         options = [discord.SelectOption(label=level, value=level) for level in SKILL_LEVELS]
         super().__init__(
-            placeholder="🧠 숙련도 선택 (숙련 / 반숙 / 트라이)",
+            placeholder="🧠 숙련도 선택 (숙련 / 반숙 / 클경 / 트라이)",
             min_values=1,
             max_values=1,
             options=options,
