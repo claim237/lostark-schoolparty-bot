@@ -127,6 +127,22 @@ async def current_ranking_text(bot: discord.Client, guild: discord.Guild | None 
     return format_ranking(counts, names, parties, today)
 
 
+async def post_now(bot: discord.Client) -> str:
+    """순위 채널에 지금 바로 올린다. 수요일 자동 게시 일정은 건드리지 않는다."""
+    if not config.RANKING_CHANNEL_ID:
+        raise RuntimeError("RANKING_CHANNEL_ID가 없어요.")
+    counts, known, parties = tally(store.all_requests())
+    channel = bot.get_channel(config.RANKING_CHANNEL_ID)
+    if channel is None:
+        channel = await bot.fetch_channel(config.RANKING_CHANNEL_ID)
+    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        raise RuntimeError("순위 채널에 글을 올릴 수 없어요.")
+    names = await _names_for(bot, channel.guild, counts, known)
+    today = datetime.now(config.KST).date().isoformat()
+    await channel.send(format_ranking(counts, names, parties, today))
+    return getattr(channel, "name", str(config.RANKING_CHANNEL_ID))
+
+
 async def post_if_due(bot: discord.Client) -> bool:
     """이번 수요일 회차를 아직 안 올렸으면 올리고 True. 첫 실행은 올리지 않고 기준만 적어 둡니다."""
     if not config.RANKING_CHANNEL_ID:

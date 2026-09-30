@@ -127,6 +127,24 @@ async def show_ranking(interaction: discord.Interaction) -> None:
     await interaction.followup.send(text, ephemeral=True)
 
 
+@bot.tree.command(name="순위게시", description="[관리자] 완료 파티 순위를 순위 채널에 지금 올립니다.")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def publish_ranking(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(ephemeral=True)
+    try:
+        channel_name = await ranking.post_now(bot)
+    except Exception:
+        log.exception("순위 게시에 실패했어요.")
+        await interaction.followup.send("순위 채널에 올리지 못했어요. 봇이 그 채널에 글을 쓸 수 있는지 확인해주세요.", ephemeral=True)
+        return
+    await interaction.followup.send(f"#{channel_name}에 순위를 올렸어요.", ephemeral=True)
+
+
+@publish_ranking.error
+async def publish_ranking_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+    await _post_panel_error(interaction, error)
+
+
 def main() -> None:
     if not config.DISCORD_TOKEN:
         raise SystemExit(
