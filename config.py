@@ -1,0 +1,42 @@
+# config.py
+# 환경변수(.env)에서 설정값을 읽어옵니다.
+
+from __future__ import annotations
+
+import os
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DISCORD_TOKEN: str = os.environ.get("DISCORD_TOKEN", "")
+
+# 요청 가능 여부를 판단할 "캐릭터 인증 완료" 역할 이름.
+# 스크린샷의 "캐릭터 인증(인증O)이 완료된 유저만 요청 가능합니다" 안내에 대응합니다.
+VERIFIED_ROLE_NAME: str = os.environ.get("VERIFIED_ROLE_NAME", "인증완료")
+
+# 인증 역할 체크를 실제로 강제할지 여부. 서버에 아직 인증 시스템/역할이 없는
+# 테스트 단계에서는 false로 두면 아무나 요청·동참할 수 있습니다.
+# 나중에 인증 시스템을 붙이면 .env에서 true로 바꾸기만 하면 됩니다 (코드 수정 불필요).
+REQUIRE_VERIFIED_ROLE: bool = os.environ.get("REQUIRE_VERIFIED_ROLE", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+# 레이드 요청이 올라올 채널 ID. 비워두면 패널이 있는 채널에 그대로 올립니다.
+# 일반 텍스트 채널은 물론 포럼 채널 ID도 넣을 수 있습니다 — 포럼이면 요청마다
+# 레이드 이름 태그가 붙은 새 게시글(스레드)로 올라갑니다.
+_request_channel_id = os.environ.get("REQUEST_CHANNEL_ID", "").strip()
+REQUEST_CHANNEL_ID: int | None = int(_request_channel_id) if _request_channel_id else None
+
+# 날짜 선택 범위 (오늘 포함 며칠 앞까지 보여줄지) / 한 번에 고를 수 있는 최대 날짜 개수
+DATE_RANGE_DAYS: int = int(os.environ.get("DATE_RANGE_DAYS", "14"))
+MAX_DATE_SELECTIONS: int = int(os.environ.get("MAX_DATE_SELECTIONS", "5"))
+
+KST = ZoneInfo("Asia/Seoul")
+
+# 완료 파티 순위를 올릴 채널. 매주 수요일 10:00 (KST)에 한 번 올라갑니다.
+_ranking_channel_id = os.environ.get("RANKING_CHANNEL_ID", "1554386122107392071").strip()
+RANKING_CHANNEL_ID: int | None = int(_ranking_channel_id) if _ranking_channel_id else None

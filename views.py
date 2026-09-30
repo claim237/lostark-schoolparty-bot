@@ -1,0 +1,927 @@
+# views.py
+# 버튼 / 셀렉트 메뉴 / 모달 등 모든 상호작용(UI) 컴포넌트를 모아둔 파일입니다.
+#
+# 흐름:
+#   PanelView(고정 패널의 "레이드 요청하기" 버튼)
+#     -> RequestBuilderView(레이드/난이도/날짜를 고르는 나만 보이는 임시 화면)
+#     -> DateTimeModal(날짜별 희망 시간 입력 팝업)
+#     -> 채널에 요청 embed 전송 + RequestView(딜러/서포터 참가·참가 취소·레이드 완료 버튼) 부착
+
+from __future__ import annotations
+
+import time
+from datetime import datetime, timedelta
+
+import discord
+
+import config
+import embeds
+from classes import class_option_groups, classes_of
+from korean import josa
+from raids import (
+    all_raid_names,
+    category_of,
+    difficulties_of,
+    party_size_of,
+    role_caps_of,
+    tag_name_of,
+)
+from store import PartyRequest, store
+
+WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"]
+
+# 캐릭터 인증/선택을 따로 하지 않는 서버라, "역할"만 딜러/서포터 두 가지로 고르고
+# 그 역할 안에서 세부 직업까지 고릅니다. (직업 목록은 classes.py 참고)
+ROLE_OPTIONS = ["딜러", "서포터"]
+ROLE_EMOJI = {"딜러": "⚔️", "서포터": "🛡️"}
+
+# 숙련도: 참가자들이 그 레이드 공략에 얼마나 익숙한지를 나타냅니다.
+SKILL_LEVELS = ["숙련", "반숙", "트라이"]
+
+
+def is_verified(member: discord.abc.User) -> bool:
+    if not isinstance(member, discord.Member):
+        return False
+    return any(role.name == config.VERIFIED_ROLE_NAME for role in member.roles)
+
+
+def new_request_id() -> str:
+    return str(int(time.time() * 1000))
+
+
+def format_date_label(iso_date: str) -> str:
+    d = datetime.fromisoformat(iso_date).date()
+    return f"{d.month}월 {d.day}일 ({WEEKDAYS[d.weekday()]})"
+
+
+def upcoming_date_options() -> list[tuple[str, str]]:
+    """(value, label) 목록: 오늘부터 config.DATE_RANGE_DAYS일 뒤까지."""
+    now = datetime.now(config.KST)
+    out: list[tuple[str, str]] = []
+    for i in range(config.DATE_RANGE_DAYS):
+        d = (now + timedelta(days=i)).date()
+        label = format_date_label(d.isoformat())
+        if i == 0:
+            label += " (오늘)"
+        out.append((d.isoformat(), label))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 1) 고정 패널의 "레이드 요청하기" 버튼
+# ---------------------------------------------------------------------------
+
+class PanelView(discord.ui.View):
+    """서버 채널에 한 번 올려두는 고정 패널. custom_id가 고정되어 있어 봇 재시작 후에도 동작합니다.
+    category를 "레이드"/"학원팟" 등으로 바꾸면 문구만 바뀐 같은 패널을 여러 개 만들 수 있습니다
+    (custom_id에 category를 포함시켜 서로 다른 패널로 구분됩니다)."""
+
+    def __init__(self, category: str = "레이드") -> None:
+        super().__init__(timeout=None)
+        self.category = category
+        self.open_request.custom_id = f"schoolparty:open_request:{category}"
+        self.open_request.label = f"{category} 요청하기"
+
+    @discord.ui.button(emoji="📋", style=discord.ButtonStyle.primary)
+    async def open_request(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if config.REQUIRE_VERIFIED_ROLE and not is_verified(interaction.user):
+            await interaction.response.send_message(
+                f"❌ 캐릭터 인증(**{config.VERIFIED_ROLE_NAME}**)이 완료된 유저만 요청할 수 있어요.",
+                ephemeral=True,
+            )
+            return
+
+        view = RequestBuilderView(author_id=interaction.user.id, category=self.category)
+        await interaction.response.send_message(
+            embed=embeds.builder_embed(None, None, [], category=self.category), view=view, ephemeral=True
+        )
+        view.message = await interaction.original_response()
+
+
+# ---------------------------------------------------------------------------
+# 2) 요청 작성 화면: 레이드 / 난이도 / 날짜 선택
+# ---------------------------------------------------------------------------
+
+class RequestBuilderView(discord.ui.View):
+    def __init__(self, author_id: int, category: str = "레이드") -> None:
+        super().__init__(timeout=600)
+        self.author_id = author_id
+        self.category = category
+        self.raid: str | None = None
+        self.difficulty: str | None = None
+        # 학원팟 패널은 숙련도를 따로 고를 필요 없이 항상 "학원팟"으로 고정합니다.
+        # (레이드 패널만 숙련/반숙/트라이 중에서 고르는 select가 보여요.)
+        self.skill_level: str | None = "학원팟" if category == "학원팟" else None
+        self.dates: list[str] = []
+        self.message: discord.Message | None = None
+
+        self.raid_select = RaidSelect(category=category)
+        self.difficulty_select = DifficultySelect(category=category)
+        self.date_select = DateSelect()
+        self.next_button = NextButton()
+
+        self.add_item(self.raid_select)
+        self.add_item(self.difficulty_select)
+        if category != "학원팟":
+            self.skill_level_select = SkillLevelSelect()
+            self.add_item(self.skill_level_select)
+        self.add_item(self.date_select)
+        self.add_item(self.next_button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("본인이 요청 중인 항목만 조작할 수 있어요.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(content="⏰ 시간이 초과되어 요청 작성이 취소됐어요. 다시 시도해주세요.", view=self)
+            except discord.HTTPException:
+                pass
+
+    def _sync_component_state(self) -> None:
+        """레이드 선택 여부에 따라 난이도 select의 옵션/활성화 상태를 갱신합니다."""
+        if self.raid:
+            diffs = difficulties_of(self.raid)
+            self.difficulty_select.options = [
+                discord.SelectOption(label=d, value=d, default=(d == self.difficulty)) for d in diffs
+            ]
+            self.difficulty_select.disabled = False
+        else:
+            self.difficulty_select.options = [
+                discord.SelectOption(
+                    label=f"{self.category}{josa(self.category, '을', '를')} 먼저 선택하세요", value="_none"
+                )
+            ]
+            self.difficulty_select.disabled = True
+
+        self.next_button.disabled = not (self.raid and self.difficulty and self.skill_level and self.dates)
+
+    async def refresh(self, interaction: discord.Interaction) -> None:
+        self._sync_component_state()
+        embed = embeds.builder_embed(
+            self.raid,
+            self.difficulty,
+            [format_date_label(d) for d in self.dates],
+            category=self.category,
+            skill_level=self.skill_level,
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+
+
+class RaidSelect(discord.ui.Select):
+    def __init__(self, category: str = "레이드") -> None:
+        options = [
+            discord.SelectOption(label=name, description=category_of(name), value=name)
+            for name in all_raid_names()
+        ]
+        super().__init__(
+            placeholder=f"⚔️ {category} 선택",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+        # custom_id를 일부러 지정하지 않습니다. 이 화면은 유저별 ephemeral 메시지라
+        # 고정 custom_id를 쓰면 동시에 여러 명이 작성할 때 서로의 View가 덮어써집니다.
+        # (discord.py가 인스턴스마다 임의의 custom_id를 자동 생성해줍니다.)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: RequestBuilderView = self.view  # type: ignore[assignment]
+        view.raid = self.values[0]
+        view.difficulty = None  # 레이드가 바뀌면 난이도는 다시 선택하게 초기화
+        for opt in self.options:
+            opt.default = opt.value == self.values[0]
+        await view.refresh(interaction)
+
+
+class DifficultySelect(discord.ui.Select):
+    def __init__(self, category: str = "레이드") -> None:
+        placeholder_label = f"{category}{josa(category, '을', '를')} 먼저 선택하세요"
+        super().__init__(
+            placeholder=f"🎯 난이도 선택 ({placeholder_label})",
+            min_values=1,
+            max_values=1,
+            options=[discord.SelectOption(label=placeholder_label, value="_none")],
+            disabled=True,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: RequestBuilderView = self.view  # type: ignore[assignment]
+        if self.values[0] == "_none":
+            await interaction.response.defer()
+            return
+        view.difficulty = self.values[0]
+        for opt in self.options:
+            opt.default = opt.value == self.values[0]
+        await view.refresh(interaction)
+
+
+class SkillLevelSelect(discord.ui.Select):
+    def __init__(self) -> None:
+        options = [discord.SelectOption(label=level, value=level) for level in SKILL_LEVELS]
+        super().__init__(
+            placeholder="🧠 숙련도 선택 (숙련 / 반숙 / 트라이)",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: RequestBuilderView = self.view  # type: ignore[assignment]
+        view.skill_level = self.values[0]
+        for opt in self.options:
+            opt.default = opt.value == self.values[0]
+        await view.refresh(interaction)
+
+
+class DateSelect(discord.ui.Select):
+    def __init__(self) -> None:
+        options = [
+            discord.SelectOption(label=label, value=value) for value, label in upcoming_date_options()
+        ]
+        super().__init__(
+            placeholder=f"📅 날짜 선택 (복수 선택 가능, 최대 {config.MAX_DATE_SELECTIONS}개)",
+            min_values=1,
+            max_values=min(config.MAX_DATE_SELECTIONS, len(options)),
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: RequestBuilderView = self.view  # type: ignore[assignment]
+        view.dates = sorted(self.values)
+        for opt in self.options:
+            opt.default = opt.value in self.values
+        await view.refresh(interaction)
+
+
+class NextButton(discord.ui.Button):
+    def __init__(self) -> None:
+        super().__init__(
+            label="다음 (시간 입력)",
+            emoji="▶",
+            style=discord.ButtonStyle.success,
+            disabled=True,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: RequestBuilderView = self.view  # type: ignore[assignment]
+        if not (view.raid and view.difficulty and view.skill_level and view.dates):
+            await interaction.response.send_message(
+                f"{view.category}/난이도/숙련도/날짜를 모두 선택해주세요.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(DateTimeModal(view))
+
+
+# ---------------------------------------------------------------------------
+# 3) 날짜별 희망 시간 입력 모달
+#    날짜마다 입력칸을 하나씩 동적으로 만듭니다. "21시 이후" / "20:00~22:00" /
+#    "상관없음" 처럼 자유 형식으로 적을 수 있고, 정해진 시간 포맷을 강제하지
+#    않습니다. (선택 가능한 날짜 자체가 이미 오늘 이후로만 제한되어 있어서
+#    "현재 시간 이후"라는 요구사항은 날짜 선택 단계에서 충족됩니다.)
+#    디스코드 모달은 입력칸을 최대 5개까지만 담을 수 있어서, 날짜도 최대
+#    5개까지만 고를 수 있게 되어 있는 것과 정확히 맞아떨어집니다.
+# ---------------------------------------------------------------------------
+
+class DateTimeModal(discord.ui.Modal):
+    def __init__(self, builder_view: RequestBuilderView) -> None:
+        super().__init__(title="날짜별 희망 시간 입력")
+        self.builder_view = builder_view
+        self.date_inputs: list[tuple[str, discord.ui.TextInput]] = []
+
+        for iso_date in builder_view.dates:
+            text_input = discord.ui.TextInput(
+                label=f"{format_date_label(iso_date)} 희망 시간",
+                placeholder="예: 21시 이후 / 20:00~22:00 / 상관없음",
+                max_length=60,
+            )
+            self.date_inputs.append((iso_date, text_input))
+            self.add_item(text_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        # 여기서부터는 채널 전송 등 시간이 걸리는 작업이라, 3초 응답 제한을 피하려고 먼저 defer 합니다.
+        await interaction.response.defer(ephemeral=True)
+
+        candidate_slots = [
+            f"{format_date_label(iso_date)}: {text_input.value.strip()}"
+            for iso_date, text_input in self.date_inputs
+        ]
+
+        # 레이드/난이도/날짜/시간까지는 다 끝났으니 작성 화면(ephemeral)은 비활성화합니다.
+        self.builder_view.stop()
+        if self.builder_view.message is not None:
+            for item in self.builder_view.children:
+                item.disabled = True
+            try:
+                await self.builder_view.message.edit(view=self.builder_view)
+            except discord.HTTPException:
+                pass
+
+        # 마지막 단계: 딜러/서포터 역할 선택. 역할까지 골라야 실제로 요청이 등록됩니다.
+        role_view = RoleSelectView(
+            requester_id=interaction.user.id,
+            raid=self.builder_view.raid,  # type: ignore[arg-type]
+            difficulty=self.builder_view.difficulty,  # type: ignore[arg-type]
+            candidate_slots=candidate_slots,
+            guild_id=interaction.guild_id,
+            origin_channel=interaction.channel,
+            category=self.builder_view.category,
+            skill_level=self.builder_view.skill_level,  # type: ignore[arg-type]
+        )
+        await interaction.followup.send(
+            embed=embeds.role_select_embed(
+                self.builder_view.raid,  # type: ignore[arg-type]
+                self.builder_view.difficulty,  # type: ignore[arg-type]
+                candidate_slots,
+                category=self.builder_view.category,
+                skill_level=self.builder_view.skill_level,
+            ),
+            view=role_view,
+            ephemeral=True,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 요청 게시 공통 헬퍼: REQUEST_CHANNEL_ID가 일반 텍스트 채널이면 그냥 메시지로,
+# 포럼 채널이면 레이드 이름으로 된 태그(+ "레이드"가 아닌 카테고리면 카테고리 태그도
+# 함께)를 붙인 새 게시글(스레드)로 올립니다.
+# ---------------------------------------------------------------------------
+
+# 레이드 이름 태그와 별개로 항상 만들어두는 카테고리 태그. "레이드"는 기본값이라
+# 따로 태그를 안 붙이고, "학원팟"처럼 구분하고 싶은 카테고리만 여기 추가하면 됩니다.
+CATEGORY_TAG_NAMES: list[str] = ["학원팟"]
+
+
+async def ensure_raid_tags(forum: discord.ForumChannel) -> discord.ForumChannel:
+    """포럼 채널에 레이드별 태그(raids.tag_name_of 기준 짧은 이름)와 카테고리 태그가
+    없으면 자동으로 만들어줍니다. (봇에 '채널 관리' 권한이 필요합니다. 권한이 없으면
+    조용히 건너뛰고, 그 경우 태그 없이 글만 올라갑니다.) 태그가 반영된 최신 채널 객체를
+    반환합니다."""
+    existing_names = {t.name for t in forum.available_tags}
+    needed_names = {tag_name_of(name) for name in all_raid_names()} | set(CATEGORY_TAG_NAMES)
+    missing = [name for name in needed_names if name not in existing_names]
+    if not missing:
+        return forum
+    new_tags = list(forum.available_tags) + [discord.ForumTag(name=name) for name in missing]
+    try:
+        updated = await forum.edit(available_tags=new_tags)
+        return updated or forum
+    except (discord.Forbidden, discord.HTTPException):
+        return forum
+
+
+async def post_request_message(
+    target_channel: discord.TextChannel | discord.Thread | discord.ForumChannel,
+    request: PartyRequest,
+    request_view: discord.ui.View,
+) -> tuple[discord.Message, int]:
+    """요청 embed를 채널(또는 포럼이면 레이드 이름 태그를 붙인 새 게시글)에 올리고,
+    (전송된 메시지, 그 메시지가 실제로 속한 채널/스레드 id)를 반환합니다."""
+    embed = embeds.request_embed(request)
+    if isinstance(target_channel, discord.ForumChannel):
+        forum = await ensure_raid_tags(target_channel)
+        raid_tag = discord.utils.get(forum.available_tags, name=tag_name_of(request.raid))
+        applied_tags = [raid_tag] if raid_tag else []
+        if request.category in CATEGORY_TAG_NAMES:
+            category_tag = discord.utils.get(forum.available_tags, name=request.category)
+            if category_tag:
+                applied_tags.append(category_tag)
+        title = f"[{request.difficulty}]"
+        if request.skill_level:
+            title += f" {request.skill_level}"
+        title += f" {request.raid}"
+        if request.candidate_slots:
+            title += f" · {request.candidate_slots[0]}"
+        result = await forum.create_thread(
+            name=title[:100],
+            embed=embed,
+            view=request_view,
+            applied_tags=applied_tags,
+        )
+        return result.message, result.thread.id
+    else:
+        sent = await target_channel.send(embed=embed, view=request_view)
+        return sent, target_channel.id
+
+
+async def refresh_request_message(client: discord.Client, req: PartyRequest) -> None:
+    """참여자 변경 등이 있을 때 원본 요청 게시물(메시지/포럼 게시글)을 최신 상태로 갱신합니다."""
+    if not (req.channel_id and req.message_id):
+        return
+    try:
+        channel = client.get_channel(req.channel_id) or await client.fetch_channel(req.channel_id)
+        msg = await channel.fetch_message(req.message_id)  # type: ignore[union-attr]
+        # 모집중이면 버튼이 계속 필요하고, 완료됐으면 더 이상 조작할 게 없어서 버튼을 없앱니다.
+        refreshed_view = RequestView(req.id, category=req.category) if req.status == "모집중" else None
+        await msg.edit(embed=embeds.request_embed(req), view=refreshed_view)
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 3-1) 마지막 단계: 딜러 / 서포터 역할 + 세부 직업 선택
+#    캐릭터 인증/선택을 하지 않는 서버라 캐릭터 대신 "역할 + 직업"만 고릅니다.
+#    역할을 먼저 골라야 그 역할에 맞는 직업 목록이 뜨고, 역할/직업을 모두 고른 뒤
+#    완료 버튼을 눌러야 실제로 요청이 등록됩니다. (RequestBuilderView와 같은 패턴)
+# ---------------------------------------------------------------------------
+
+class RoleSelectView(discord.ui.View):
+    def __init__(
+        self,
+        requester_id: int,
+        raid: str,
+        difficulty: str,
+        candidate_slots: list[str],
+        guild_id: int | None,
+        origin_channel: discord.abc.MessageableChannel | None,
+        category: str = "레이드",
+        skill_level: str | None = None,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.requester_id = requester_id
+        self.raid = raid
+        self.difficulty = difficulty
+        self.candidate_slots = candidate_slots
+        self.guild_id = guild_id
+        self.origin_channel = origin_channel
+        self.category = category
+        self.skill_level = skill_level
+        self.role: str | None = None
+        self.klass: str | None = None
+
+        self.role_select = RoleSelect()
+        # 직업 select는 역할에 따라 개수가 달라질 수 있어서(디스코드 셀렉트는 옵션
+        # 25개까지만 가능 — 딜러 직업이 25개를 넘으면 셀렉트를 2개로 나눕니다)
+        # 리스트로 관리하고, 역할이 바뀔 때마다 _rebuild_class_selects()에서 다시 만듭니다.
+        self.class_selects: list[ClassSelect] = [ClassSelect()]
+        self.confirm_button = RoleConfirmButton()
+        self.add_item(self.role_select)
+        self.add_item(self.class_selects[0])
+        self.add_item(self.confirm_button)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.requester_id:
+            await interaction.response.send_message("본인이 작성 중인 요청만 조작할 수 있어요.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+
+    def _rebuild_class_selects(self, group_count: int) -> None:
+        """직업 select 개수가 이전과 달라졌으면(예: 딜러↔서포터로 역할이 바뀌면서
+        1개↔2개로 바뀌는 경우) View에서 기존 것들을 빼고 필요한 개수만큼 새로
+        만들어 끼워 넣습니다. role_select 바로 다음, confirm_button 바로 앞 자리를
+        유지합니다."""
+        if len(self.class_selects) == group_count:
+            return
+        for cs in self.class_selects:
+            self.remove_item(cs)
+        self.remove_item(self.confirm_button)
+        self.class_selects = [ClassSelect() for _ in range(group_count)]
+        for cs in self.class_selects:
+            self.add_item(cs)
+        self.add_item(self.confirm_button)
+
+    def _sync_component_state(self) -> None:
+        if self.role:
+            groups = class_option_groups(self.role)
+            self._rebuild_class_selects(len(groups))
+            n = len(groups)
+            for i, (cs, group) in enumerate(zip(self.class_selects, groups)):
+                cs.options = [
+                    discord.SelectOption(label=c, value=c, default=(c == self.klass)) for c in group
+                ]
+                cs.disabled = False
+                cs.placeholder = (
+                    f"🧑‍🎓 {self.role} 직업 선택 ({i + 1}/{n})" if n > 1 else f"🧑‍🎓 {self.role} 직업 선택"
+                )
+        else:
+            self._rebuild_class_selects(1)
+            cs = self.class_selects[0]
+            cs.options = [discord.SelectOption(label="역할을 먼저 선택하세요", value="_none")]
+            cs.disabled = True
+            cs.placeholder = "🧑‍🎓 직업 선택 (역할을 먼저 선택하세요)"
+
+        self.confirm_button.disabled = not (self.role and self.klass)
+
+    async def refresh(self, interaction: discord.Interaction) -> None:
+        self._sync_component_state()
+        embed = embeds.role_select_embed(
+            self.raid,
+            self.difficulty,
+            self.candidate_slots,
+            self.role,
+            self.klass,
+            category=self.category,
+            skill_level=self.skill_level,
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+
+
+class RoleSelect(discord.ui.Select):
+    def __init__(self) -> None:
+        options = [
+            discord.SelectOption(label=f"{ROLE_EMOJI[r]} {r}", value=r) for r in ROLE_OPTIONS
+        ]
+        super().__init__(placeholder="🧑‍🤝‍🧑 역할 선택 (딜러 / 서포터)", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: RoleSelectView = self.view  # type: ignore[assignment]
+        view.role = self.values[0]
+        view.klass = None  # 역할이 바뀌면 직업은 다시 선택하게 초기화
+        for opt in self.options:
+            opt.default = opt.value == self.values[0]
+        await view.refresh(interaction)
+
+
+class ClassSelect(discord.ui.Select):
+    def __init__(self) -> None:
+        super().__init__(
+            placeholder="🧑‍🎓 직업 선택 (역할을 먼저 선택하세요)",
+            min_values=1,
+            max_values=1,
+            options=[discord.SelectOption(label="역할을 먼저 선택하세요", value="_none")],
+            disabled=True,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: RoleSelectView = self.view  # type: ignore[assignment]
+        if self.values[0] == "_none":
+            await interaction.response.defer()
+            return
+        view.klass = self.values[0]
+        # 직업 select가 2개 이상 나뉘어 있을 수도 있어서(딜러 직업 25개 초과), 어느
+        # select를 눌렀든 view.klass만 갱신하면 refresh() 안의 _sync_component_state()가
+        # 모든 select의 선택 표시를 다시 정확하게 맞춰줍니다.
+        await view.refresh(interaction)
+
+
+class RoleConfirmButton(discord.ui.Button):
+    def __init__(self) -> None:
+        super().__init__(label="완료 (요청 등록)", emoji="✅", style=discord.ButtonStyle.success, disabled=True)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: RoleSelectView = self.view  # type: ignore[assignment]
+        if not (view.role and view.klass):
+            await interaction.response.send_message("역할과 직업을 모두 선택해주세요.", ephemeral=True)
+            return
+
+        # 아래에서 채널에 메시지를 보내는 등 네트워크 호출이 있어서 3초 안에 못 끝날 수 있습니다.
+        # 그래서 무엇보다 먼저 "일단 받았어요"라고 응답부터 해둡니다 (안 그러면 디스코드가
+        # "OOO 님이 적시에 응답하지 않았어요" 오류를 띄웁니다).
+        await interaction.response.defer()
+
+        request = PartyRequest(
+            id=new_request_id(),
+            requester_id=interaction.user.id,
+            requester_name=str(interaction.user),
+            requester_role=view.role,
+            requester_class=view.klass,
+            raid=view.raid,
+            difficulty=view.difficulty,
+            candidate_slots=view.candidate_slots,
+            guild_id=view.guild_id,
+            category=view.category,
+            skill_level=view.skill_level or "",
+        )
+
+        target_channel = view.origin_channel
+        if config.REQUEST_CHANNEL_ID:
+            fetched = interaction.client.get_channel(config.REQUEST_CHANNEL_ID)
+            if isinstance(fetched, (discord.TextChannel, discord.ForumChannel)):
+                target_channel = fetched
+
+        if not isinstance(target_channel, (discord.TextChannel, discord.Thread, discord.ForumChannel)):
+            for item in view.children:
+                item.disabled = True
+            await interaction.edit_original_response(
+                content="❌ 요청을 올릴 채널을 찾지 못했어요. `.env`의 `REQUEST_CHANNEL_ID`를 확인해주세요.",
+                embed=None,
+                view=view,
+            )
+            return
+
+        request_view = RequestView(request.id, category=request.category)
+        try:
+            sent, channel_id = await post_request_message(target_channel, request, request_view)
+        except discord.Forbidden:
+            for item in view.children:
+                item.disabled = True
+            await interaction.edit_original_response(
+                content=(
+                    f"❌ 봇이 <#{target_channel.id}> 채널에 메시지를 보낼 권한이 없어요.\n"
+                    "채널 편집 → 권한에서 봇 역할에 **채널 보기 / 메시지 보내기 / 임베드 링크**를 "
+                    "(포럼이면 **스레드 만들기**도) 허용해주세요. "
+                    "(요청 내용은 저장되지 않았으니, 권한을 고친 뒤 다시 시도해주세요.)"
+                ),
+                embed=None,
+                view=view,
+            )
+            return
+        except discord.HTTPException as e:
+            for item in view.children:
+                item.disabled = True
+            await interaction.edit_original_response(
+                content=f"❌ 요청을 채널에 올리는 중 오류가 발생했어요: {e}",
+                embed=None,
+                view=view,
+            )
+            return
+
+        request.channel_id = channel_id
+        request.message_id = sent.id
+        store.add(request)
+
+        similar = [
+            r
+            for r in store.find_similar_open(request.raid, request.difficulty, view.guild_id, request.category)
+            if r.id != request.id
+        ]
+
+        for item in view.children:
+            item.disabled = True
+        await interaction.edit_original_response(
+            embed=embeds.almost_done_embed(request, sent.jump_url, similar_count=len(similar)),
+            view=view,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4) 실제 요청 게시물의 딜러 참가 / 서포터 참가 / 참가 취소 / 레이드 완료 버튼
+# ---------------------------------------------------------------------------
+
+async def handle_join_role_click(interaction: discord.Interaction, request_id: str, role: str) -> None:
+    """딜러 참가 / 서포터 참가 버튼의 공통 처리. 역할은 버튼으로 이미 정해졌으니
+    직업만 고르면 되는 선택 메뉴를 띄웁니다."""
+    req = store.get(request_id)
+    if req is None:
+        await interaction.response.send_message("요청 정보를 찾을 수 없어요.", ephemeral=True)
+        return
+    if req.status == "완료":
+        await interaction.response.send_message(
+            f"이미 완료된 {req.category}{josa(req.category, '이라', '라')} 참가할 수 없어요.", ephemeral=True
+        )
+        return
+    if interaction.user.id == req.requester_id:
+        await interaction.response.send_message("본인이 등록한 요청이라 참가가 필요 없어요.", ephemeral=True)
+        return
+    if interaction.user.id in req.participant_ids:
+        await interaction.response.send_message(
+            "이미 참가 중이에요. 역할/직업을 바꾸고 싶으면 먼저 **참가 취소**를 누른 뒤 다시 참가해주세요.",
+            ephemeral=True,
+        )
+        return
+
+    max_size = party_size_of(req.raid)
+    current_size = 1 + len(req.participant_ids)  # 1명은 요청자 본인
+    if current_size >= max_size:
+        await interaction.response.send_message(
+            f"❌ **{req.raid}**는 최대 {max_size}인이라 정원이 다 찼어요. (현재 {current_size}/{max_size}명)",
+            ephemeral=True,
+        )
+        return
+
+    # 전체 인원과 별개로, 딜러/서포터 각각의 정원도 확인합니다. (예: 전체는 자리가
+    # 있어도 딜러 자리가 이미 다 찼으면 딜러로는 참가할 수 없음)
+    dealer_cap, support_cap = role_caps_of(req.raid)
+    dealer_count, support_count = req.role_counts()
+    role_count = support_count if role == "서포터" else dealer_count
+    role_cap = support_cap if role == "서포터" else dealer_cap
+    if role_count >= role_cap:
+        await interaction.response.send_message(
+            f"❌ **{req.raid}**는 {role} 정원이 다 찼어요. (현재 {role_count}/{role_cap}명)",
+            ephemeral=True,
+        )
+        return
+
+    if config.REQUIRE_VERIFIED_ROLE and not is_verified(interaction.user):
+        await interaction.response.send_message(
+            f"❌ 캐릭터 인증(**{config.VERIFIED_ROLE_NAME}**)이 완료된 유저만 참가할 수 있어요.",
+            ephemeral=True,
+        )
+        return
+
+    class_view = JoinClassSelectView(request_id=request_id, user_id=interaction.user.id, role=role)
+    await interaction.response.send_message(
+        f"{ROLE_EMOJI.get(role, '')} **{role}**로 참가할 직업을 선택해주세요.",
+        view=class_view,
+        ephemeral=True,
+    )
+
+
+async def handle_leave_click(interaction: discord.Interaction, request_id: str, current_view: discord.ui.View) -> None:
+    """참가 취소 버튼 처리."""
+    req = store.get(request_id)
+    if req is None:
+        await interaction.response.send_message("요청 정보를 찾을 수 없어요.", ephemeral=True)
+        return
+    if interaction.user.id == req.requester_id:
+        await interaction.response.send_message("본인이 등록한 요청이라 참가 취소할 수 없어요.", ephemeral=True)
+        return
+    if interaction.user.id not in req.participant_ids:
+        await interaction.response.send_message("참가 중이 아니에요.", ephemeral=True)
+        return
+
+    req.participant_ids.remove(interaction.user.id)
+    req.participant_roles.pop(str(interaction.user.id), None)
+    req.participant_classes.pop(str(interaction.user.id), None)
+    store.update(req)
+    await interaction.response.edit_message(embed=embeds.request_embed(req), view=current_view)
+
+
+class RequestView(discord.ui.View):
+    """모집중인 요청 1건당 하나씩 생성되는 View. custom_id에 request_id를 포함시켜
+    봇이 재시작되어도 (on_ready에서 재등록하면) 버튼이 계속 동작합니다. {category} 완료 버튼은
+    공격대 생성자만 누를 수 있고, 누르면 이 게시물엔 더 이상 버튼이 남지 않습니다."""
+
+    def __init__(self, request_id: str, category: str = "레이드") -> None:
+        super().__init__(timeout=None)
+        self.request_id = request_id
+        self.category = category
+        self.join_dealer_button.custom_id = f"schoolparty:join_dealer:{request_id}"
+        self.join_support_button.custom_id = f"schoolparty:join_support:{request_id}"
+        self.leave_button.custom_id = f"schoolparty:leave:{request_id}"
+        self.complete_button.custom_id = f"schoolparty:complete:{request_id}"
+        self.complete_button.label = f"{category} 완료"
+        self.delete_button.custom_id = f"schoolparty:delete:{request_id}"
+
+    @discord.ui.button(label="딜러 참가", emoji="⚔️", style=discord.ButtonStyle.primary)
+    async def join_dealer_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await handle_join_role_click(interaction, self.request_id, "딜러")
+
+    @discord.ui.button(label="서포터 참가", emoji="🛡️", style=discord.ButtonStyle.success)
+    async def join_support_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await handle_join_role_click(interaction, self.request_id, "서포터")
+
+    @discord.ui.button(label="참가 취소", emoji="🚪", style=discord.ButtonStyle.secondary)
+    async def leave_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await handle_leave_click(interaction, self.request_id, self)
+
+    @discord.ui.button(label="레이드 완료", emoji="🏁", style=discord.ButtonStyle.danger)
+    async def complete_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        req = store.get(self.request_id)
+        if req is None:
+            await interaction.response.send_message("요청 정보를 찾을 수 없어요.", ephemeral=True)
+            return
+        if interaction.user.id != req.requester_id:
+            await interaction.response.send_message(
+                f"❌ 공격대 생성자만 {req.category} 완료 처리를 할 수 있어요.", ephemeral=True
+            )
+            return
+        if req.status == "완료":
+            await interaction.response.send_message(
+                f"이미 완료 처리된 {req.category}{josa(req.category, '이에요', '예요')}.", ephemeral=True
+            )
+            return
+
+        req.status = "완료"
+        req.decided_by_id = interaction.user.id
+        req.completed_at = datetime.now(config.KST).isoformat(timespec="seconds")
+        store.update(req)
+
+        # 참가자 기록(누가 어떤 역할/직업으로 참가했는지)은 store(requests.json)에
+        # 그대로 남아있어서 나중에 랭킹 등에 활용할 수 있습니다. 게시물 자체는 채널을
+        # 깔끔하게 유지하기 위해 완료 즉시 삭제합니다 (포럼이면 스레드 전체를 삭제).
+        await interaction.response.defer()
+        try:
+            channel = interaction.channel
+            if isinstance(channel, discord.Thread):
+                await channel.delete()
+            elif interaction.message is not None:
+                await interaction.message.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+    @discord.ui.button(label="삭제", emoji="🗑️", style=discord.ButtonStyle.secondary)
+    async def delete_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        req = store.get(self.request_id)
+        if req is None:
+            await interaction.response.send_message("요청 정보를 찾을 수 없어요.", ephemeral=True)
+            return
+        if interaction.user.id != req.requester_id:
+            await interaction.response.send_message(
+                f"❌ 공격대 생성자만 삭제할 수 있어요.", ephemeral=True
+            )
+            return
+        if req.status == "완료":
+            await interaction.response.send_message(
+                "이미 완료된 글은 순위에 남아 있어서 여기서 지우지 않아요.", ephemeral=True
+            )
+            return
+
+        # 기록에서 먼저 빼야, 글 삭제가 실패해도 순위에는 안 들어갑니다.
+        store.remove(req.id)
+        await interaction.response.defer()
+        try:
+            channel = interaction.channel
+            if isinstance(channel, discord.Thread):
+                await channel.delete()
+            elif interaction.message is not None:
+                await interaction.message.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 5) 딜러/서포터 참가 버튼을 눌렀을 때 뜨는, 직업만 고르면 되는 선택 메뉴
+#    (역할은 이미 버튼으로 정해졌으니 직업 하나만 고르면 바로 참가됩니다.)
+# ---------------------------------------------------------------------------
+
+class JoinClassSelectView(discord.ui.View):
+    def __init__(self, request_id: str, user_id: int, role: str) -> None:
+        super().__init__(timeout=180)
+        self.request_id = request_id
+        self.user_id = user_id
+        self.role = role
+        # 디스코드 셀렉트는 옵션 25개까지만 가능해서, 직업이 25개를 넘는 역할(딜러)은
+        # 여러 개의 select로 나눠서 보여줍니다.
+        groups = class_option_groups(role)
+        n = len(groups)
+        for i, group in enumerate(groups):
+            suffix = f" ({i + 1}/{n})" if n > 1 else ""
+            self.add_item(JoinClassOnlySelect(role, group, suffix))
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message("본인만 조작할 수 있어요.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+
+
+class JoinClassOnlySelect(discord.ui.Select):
+    def __init__(self, role: str, class_options: list[str] | None = None, label_suffix: str = "") -> None:
+        source = class_options if class_options is not None else classes_of(role)
+        options = [discord.SelectOption(label=c, value=c) for c in source]
+        super().__init__(
+            placeholder=f"🧑‍🎓 {role} 직업 선택{label_suffix}", min_values=1, max_values=1, options=options
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        # 원본 게시물을 다시 불러와 수정하는 네트워크 호출이 있어 3초를 넘길 수 있으므로,
+        # 다른 작업을 하기 전에 먼저 응답부터 확보해둡니다.
+        await interaction.response.defer()
+
+        view: JoinClassSelectView = self.view  # type: ignore[assignment]
+        klass = self.values[0]
+
+        req = store.get(view.request_id)
+
+        # 모집중일 때만 참가할 수 있으므로, 완료됐거나 사라진 경우만 막습니다.
+        if req is None or req.status == "완료":
+            for item in view.children:
+                item.disabled = True
+            await interaction.edit_original_response(
+                content="이미 완료됐거나 사라진 요청이라 참가할 수 없어요.", view=view
+            )
+            return
+
+        # 선택 메뉴가 떠 있는 동안 다른 사람이 먼저 정원을 채웠을 수도 있으니 다시 확인합니다.
+        if interaction.user.id not in req.participant_ids:
+            max_size = party_size_of(req.raid)
+            current_size = 1 + len(req.participant_ids)
+            if current_size >= max_size:
+                for item in view.children:
+                    item.disabled = True
+                await interaction.edit_original_response(
+                    content=f"❌ 그 사이에 정원({max_size}명)이 다 찼어요. 다음 기회에 함께해요!",
+                    view=view,
+                )
+                return
+
+            # 전체 정원과 별개로, 그 사이 딜러/서포터 각각의 정원이 찼는지도 다시 확인합니다.
+            dealer_cap, support_cap = role_caps_of(req.raid)
+            dealer_count, support_count = req.role_counts()
+            role_count = support_count if view.role == "서포터" else dealer_count
+            role_cap = support_cap if view.role == "서포터" else dealer_cap
+            if role_count >= role_cap:
+                for item in view.children:
+                    item.disabled = True
+                await interaction.edit_original_response(
+                    content=f"❌ 그 사이에 **{view.role}** 정원({role_cap}명)이 다 찼어요. 다음 기회에 함께해요!",
+                    view=view,
+                )
+                return
+
+        if interaction.user.id not in req.participant_ids:
+            req.participant_ids.append(interaction.user.id)
+        req.participant_roles[str(interaction.user.id)] = view.role
+        req.participant_classes[str(interaction.user.id)] = klass
+        store.update(req)
+
+        await refresh_request_message(interaction.client, req)
+
+        for item in view.children:
+            item.disabled = True
+        await interaction.edit_original_response(
+            content=f"✅ **{ROLE_EMOJI.get(view.role, '')} {view.role} · {klass}**로 참가했어요!", view=view
+        )

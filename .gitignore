@@ -1,0 +1,13 @@
+# 봇 토큰이 들어있는 파일 — 절대 커밋하지 마세요
+.env
+
+# 런타임 데이터
+requests.json
+requests.json.tmp
+
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+ranking_state.json
