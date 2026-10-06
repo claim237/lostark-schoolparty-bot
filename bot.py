@@ -13,6 +13,7 @@ from discord.ext import commands, tasks
 
 import config
 import embeds
+import promotion
 import ranking
 from store import store
 from views import PanelView, RequestView, ensure_raid_tags, refresh_request_message
@@ -20,9 +21,11 @@ from views import PanelView, RequestView, ensure_raid_tags, refresh_request_mess
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
 log = logging.getLogger("schoolparty-bot")
 
-# 개인 메시지(멤버 목록/메시지 내용) 관련 privileged intent는 필요하지 않습니다.
-# 슬래시 커맨드·버튼·셀렉트·모달만 사용하기 때문입니다.
+# 신입 길드원 자동 전환 때문에 멤버 목록(Server Members Intent)이 필요합니다.
+# 개발자 포털 Bot 탭에서 Server Members Intent를 켜두지 않으면 봇이 시작되지 않아요.
+# 메시지 내용 intent는 여전히 필요 없습니다.
 intents = discord.Intents.default()
+intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
@@ -54,6 +57,8 @@ async def on_ready() -> None:
 
     if not weekly_ranking.is_running():
         weekly_ranking.start()
+    if not newbie_promotion.is_running():
+        newbie_promotion.start()
 
     log.info("%s (id: %s) 로 로그인했습니다.", bot.user, bot.user.id if bot.user else "?")
 
@@ -68,6 +73,21 @@ async def weekly_ranking() -> None:
 
 @weekly_ranking.before_loop
 async def before_weekly_ranking() -> None:
+    await bot.wait_until_ready()
+
+
+@tasks.loop(hours=1)
+async def newbie_promotion() -> None:
+    try:
+        count = await promotion.promote_due_members(bot)
+        if count:
+            log.info("신입 길드원 %d명을 길드원으로 바꿨어요.", count)
+    except Exception:
+        log.exception("신입 길드원 자동 전환에 실패했어요.")
+
+
+@newbie_promotion.before_loop
+async def before_newbie_promotion() -> None:
     await bot.wait_until_ready()
 
 
