@@ -165,6 +165,72 @@ async def publish_ranking_error(interaction: discord.Interaction, error: app_com
     await _post_panel_error(interaction, error)
 
 
+@bot.tree.command(name="신입전환", description="[관리자] 신입 길드원 자동 전환을 테스트합니다. 기본은 미리보기만 해요.")
+@app_commands.describe(
+    대상="이 사람만 기간과 상관없이 바로 길드원으로 바꿉니다.",
+    실행="대상 없이 True로 하면, 기간이 지난 신입 길드원을 지금 실제로 전부 바꿉니다.",
+)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def test_promotion(
+    interaction: discord.Interaction,
+    대상: discord.Member | None = None,
+    실행: bool = False,
+) -> None:
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    if guild is None:
+        await interaction.followup.send("서버 안에서만 쓸 수 있어요.", ephemeral=True)
+        return
+
+    newbie, member_role = promotion.get_roles(guild)
+    if newbie is None or member_role is None:
+        await interaction.followup.send(
+            f"서버에서 '{config.NEWBIE_ROLE_NAME}' 또는 '{config.MEMBER_ROLE_NAME}' 역할을 찾지 못했어요. "
+            "역할 이름이 정확히 같은지 확인해주세요.",
+            ephemeral=True,
+        )
+        return
+
+    # 1) 특정 한 명만 바로 전환 (테스트 계정용)
+    if 대상 is not None:
+        if newbie not in 대상.roles:
+            await interaction.followup.send(
+                f"{대상.display_name} 님은 '{config.NEWBIE_ROLE_NAME}' 역할이 없어요.", ephemeral=True
+            )
+            return
+        try:
+            await promotion.promote_member(대상, f"/신입전환 테스트 ({interaction.user})")
+        except discord.Forbidden:
+            await interaction.followup.send(promotion.PERMISSION_HINT, ephemeral=True)
+            return
+        await interaction.followup.send(f"{대상.display_name} 님을 길드원으로 바꿨어요.", ephemeral=True)
+        return
+
+    due = promotion.due_members(guild)
+    days = config.NEWBIE_PROMOTE_DAYS
+
+    # 2) 미리보기 (기본값): 아무것도 바꾸지 않고 명단만 보여줍니다.
+    if not 실행:
+        if not due:
+            text = f"입장 {days}일이 지난 신입 길드원이 없어요. (신입 길드원 총 {len(newbie.members)}명)"
+        else:
+            names = "\n".join(f"- {m.display_name} (입장 {m.joined_at.astimezone(config.KST):%m/%d})" for m in due)
+            text = f"지금 돌리면 {len(due)}명이 길드원으로 바뀌어요. (기준 {days}일)\n{names}"
+        if len(text) > 1900:
+            text = text[:1900] + "\n…(이하 생략)"
+        await interaction.followup.send(text + "\n\n실제로 바꾸려면 `실행:True`를 붙여주세요.", ephemeral=True)
+        return
+
+    # 3) 실행: 한 시간마다 도는 자동 전환을 지금 한 번 돌립니다.
+    count = await promotion.promote_due_members(bot)
+    await interaction.followup.send(f"{count}명을 길드원으로 바꿨어요. (기준 {days}일)", ephemeral=True)
+
+
+@test_promotion.error
+async def test_promotion_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+    await _post_panel_error(interaction, error)
+
+
 def main() -> None:
     if not config.DISCORD_TOKEN:
         raise SystemExit(

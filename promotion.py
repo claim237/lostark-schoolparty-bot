@@ -1,6 +1,7 @@
 # promotion.py
 # 온보딩으로 '신입 길드원' 역할을 받은 사람이 서버에 들어온 지 정해진 일수가 지나면
 # '신입 길드원'을 빼고 '길드원'을 붙여줍니다. bot.py에서 한 시간마다 한 번 돌립니다.
+# 테스트용으로 관리자 명령 /신입전환 도 이 파일의 함수를 씁니다.
 #
 # 필요한 설정 (디스코드 쪽)
 # - 개발자 포털 Bot 탭에서 Server Members Intent 켜기 (안 켜면 봇이 아예 안 켜집니다)
@@ -18,40 +19,60 @@ import config
 
 log = logging.getLogger("schoolparty-bot")
 
+PERMISSION_HINT = (
+    "역할을 바꿀 권한이 없어요. 봇 역할에 '역할 관리' 권한이 있는지, "
+    f"봇 역할이 '{config.NEWBIE_ROLE_NAME}'·'{config.MEMBER_ROLE_NAME}'보다 위에 있는지 확인해주세요."
+)
+
+
+def get_roles(guild: discord.Guild) -> tuple[discord.Role | None, discord.Role | None]:
+    """(신입 길드원 역할, 길드원 역할). 서버에 없으면 None."""
+    newbie = discord.utils.get(guild.roles, name=config.NEWBIE_ROLE_NAME)
+    member_role = discord.utils.get(guild.roles, name=config.MEMBER_ROLE_NAME)
+    return newbie, member_role
+
+
+def due_members(guild: discord.Guild, days: int | None = None) -> list[discord.Member]:
+    """신입 길드원 중 입장한 지 days일이 지난 사람들. days를 안 주면 설정값을 씁니다."""
+    days = config.NEWBIE_PROMOTE_DAYS if days is None else days
+    newbie, member_role = get_roles(guild)
+    if newbie is None or member_role is None:
+        return []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    return [
+        m for m in newbie.members
+        if not m.bot and m.joined_at is not None and m.joined_at <= cutoff
+    ]
+
+
+async def promote_member(member: discord.Member, reason: str) -> None:
+    """한 명을 신입 길드원에서 길드원으로 바꿉니다. 권한이 없으면 discord.Forbidden이 납니다."""
+    newbie, member_role = get_roles(member.guild)
+    if newbie is None or member_role is None:
+        raise LookupError("역할을 찾지 못했어요.")
+    if member_role not in member.roles:
+        await member.add_roles(member_role, reason=reason)
+    if newbie in member.roles:
+        await member.remove_roles(newbie, reason=reason)
+    log.info("%s (%s) 님을 길드원으로 바꿨어요. (%s)", member.display_name, member.id, reason)
+
 
 async def promote_due_members(bot: discord.Client) -> int:
     """기간이 지난 신입 길드원을 길드원으로 바꾸고, 바꾼 인원 수를 돌려줍니다."""
     if config.NEWBIE_PROMOTE_DAYS <= 0:
         return 0
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=config.NEWBIE_PROMOTE_DAYS)
+    reason = f"입장 {config.NEWBIE_PROMOTE_DAYS}일 경과, 길드원 전환"
     promoted = 0
-
     for guild in bot.guilds:
-        newbie = discord.utils.get(guild.roles, name=config.NEWBIE_ROLE_NAME)
-        member_role = discord.utils.get(guild.roles, name=config.MEMBER_ROLE_NAME)
-        if newbie is None or member_role is None:
-            continue
-
-        for member in list(newbie.members):
-            if member.bot or member.joined_at is None or member.joined_at > cutoff:
-                continue
+        for member in due_members(guild):
             try:
-                if member_role not in member.roles:
-                    await member.add_roles(member_role, reason=f"입장 {config.NEWBIE_PROMOTE_DAYS}일 경과, 길드원 전환")
-                await member.remove_roles(newbie, reason=f"입장 {config.NEWBIE_PROMOTE_DAYS}일 경과, 길드원 전환")
+                await promote_member(member, reason)
             except discord.Forbidden:
-                log.error(
-                    "역할을 바꿀 권한이 없어요. 봇 역할에 '역할 관리' 권한이 있는지, "
-                    "봇 역할이 '%s'·'%s'보다 위에 있는지 확인해주세요.",
-                    config.NEWBIE_ROLE_NAME,
-                    config.MEMBER_ROLE_NAME,
-                )
+                log.error(PERMISSION_HINT)
                 break
             except discord.HTTPException:
                 log.exception("%s 역할 변경에 실패했어요.", member)
                 continue
             promoted += 1
-            log.info("%s (%s) 님을 길드원으로 바꿨어요.", member.display_name, member.id)
-
     return promoted
