@@ -45,7 +45,30 @@ def due_members(guild: discord.Guild, days: int | None = None) -> list[discord.M
     ]
 
 
-async def promote_member(member: discord.Member, reason: str) -> None:
+async def announce_promotion(bot: discord.Client, member: discord.Member) -> None:
+    """승급 알림을 지정 채널에 한 줄 올립니다. 채널이 없거나 권한이 없으면 로그만 남깁니다."""
+    if not config.PROMOTION_CHANNEL_ID:
+        return
+    channel = bot.get_channel(config.PROMOTION_CHANNEL_ID)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(config.PROMOTION_CHANNEL_ID)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            log.warning("승급 알림 채널(%s)을 찾지 못했어요.", config.PROMOTION_CHANNEL_ID)
+            return
+    if not isinstance(channel, discord.abc.Messageable):
+        log.warning("승급 알림 채널(%s)에 글을 쓸 수 없어요.", config.PROMOTION_CHANNEL_ID)
+        return
+    text = f"{member.mention}님이 신입 길드원에서 길드원으로 승급했어요."
+    try:
+        await channel.send(text)
+    except discord.Forbidden:
+        log.error("승급 알림 채널에 글을 쓸 권한이 없어요. 봇에게 해당 채널 쓰기 권한을 주세요.")
+    except discord.HTTPException:
+        log.exception("승급 알림을 올리지 못했어요.")
+
+
+async def promote_member(member: discord.Member, reason: str, bot: discord.Client | None = None) -> None:
     """한 명을 신입 길드원에서 길드원으로 바꿉니다. 권한이 없으면 discord.Forbidden이 납니다."""
     newbie, member_role = get_roles(member.guild)
     if newbie is None or member_role is None:
@@ -55,6 +78,8 @@ async def promote_member(member: discord.Member, reason: str) -> None:
     if newbie in member.roles:
         await member.remove_roles(newbie, reason=reason)
     log.info("%s (%s) 님을 길드원으로 바꿨어요. (%s)", member.display_name, member.id, reason)
+    if bot is not None:
+        await announce_promotion(bot, member)
 
 
 async def promote_due_members(bot: discord.Client) -> int:
@@ -67,7 +92,7 @@ async def promote_due_members(bot: discord.Client) -> int:
     for guild in bot.guilds:
         for member in due_members(guild):
             try:
-                await promote_member(member, reason)
+                await promote_member(member, reason, bot)
             except discord.Forbidden:
                 log.error(PERMISSION_HINT)
                 break

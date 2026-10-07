@@ -46,3 +46,7 @@ RANKING_CHANNEL_ID: int | None = int(_ranking_channel_id) if _ranking_channel_id
 NEWBIE_PROMOTE_DAYS: int = int(os.environ.get("NEWBIE_PROMOTE_DAYS", "7"))
 NEWBIE_ROLE_NAME: str = os.environ.get("NEWBIE_ROLE_NAME", "신입 길드원")
 MEMBER_ROLE_NAME: str = os.environ.get("MEMBER_ROLE_NAME", "길드원")
+
+# 신입→길드원 승급 알림을 올릴 채널. 비우면 알림을 올리지 않습니다.
+_promotion_channel_id = os.environ.get("PROMOTION_CHANNEL_ID", "1495563204024336534").strip()
+PROMOTION_CHANNEL_ID: int | None = int(_promotion_channel_id) if _promotion_channel_id else None

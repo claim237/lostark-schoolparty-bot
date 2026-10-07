@@ -199,7 +199,7 @@ async def test_promotion(
             )
             return
         try:
-            await promotion.promote_member(대상, f"/신입전환 테스트 ({interaction.user})")
+            await promotion.promote_member(대상, f"/신입전환 테스트 ({interaction.user})", bot)
         except discord.Forbidden:
             await interaction.followup.send(promotion.PERMISSION_HINT, ephemeral=True)
             return
