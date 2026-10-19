@@ -20,6 +20,7 @@ from classes import class_option_groups, classes_of
 from korean import josa
 from raids import (
     all_raid_names,
+    available_raid_names,
     category_of,
     difficulties_of,
     party_size_of,
@@ -177,7 +178,8 @@ class RaidSelect(discord.ui.Select):
     def __init__(self, category: str = "레이드") -> None:
         options = [
             discord.SelectOption(label=name, description=category_of(name), value=name)
-            for name in all_raid_names()
+            # 기간이 끝난 이벤트 레이드는 빼고 보여줍니다. (raids.RAID_AVAILABLE_UNTIL)
+            for name in available_raid_names()
         ]
         super().__init__(
             placeholder=f"⚔️ {category} 선택",

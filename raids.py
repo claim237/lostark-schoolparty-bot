@@ -5,6 +5,9 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
+
+from config import KST
 #
 # 여기만 수정하면 봇 전체(레이드 선택 메뉴, 난이도 선택 메뉴)에 자동으로 반영됩니다.
 # 로스트아크는 업데이트가 잦은 게임이라, 새 레이드가 나오거나 특정 난이도가
@@ -70,6 +73,30 @@ def all_raid_names() -> list[str]:
     for raids in RAIDS.values():
         names.extend(raids.keys())
     return names
+
+
+# 기간 한정 레이드의 "모집 마감 시각"(KST). 이 시각이 지나면 레이드 선택 메뉴에서 자동으로 빠집니다.
+# 정기 점검(수요일 06:00) 시작 시각 기준입니다. 미리 모집할 수 있게 "시작 시각"은 따로 두지 않았습니다.
+# 다음 기간제 레이드가 나오면 여기 한 줄만 추가하면 됩니다.
+# 출처: 스마일게이트 뉴스룸 / 인벤 (3막 익스트림 9/23~10/21, 종막 익스트림 10/21~11/18)
+RAID_AVAILABLE_UNTIL: dict[str, datetime] = {
+    "(이벤트) 3막 익스트림": datetime(2026, 10, 21, 6, 0, tzinfo=KST),
+    "(이벤트) 종막 익스트림": datetime(2026, 11, 18, 6, 0, tzinfo=KST),
+}
+
+
+def is_raid_available(raid_name: str, now: datetime | None = None) -> bool:
+    """기간 한정 레이드가 아직 모집 가능한지 확인합니다. 기간이 없는 레이드는 항상 True."""
+    until = RAID_AVAILABLE_UNTIL.get(raid_name)
+    if until is None:
+        return True
+    now = now or datetime.now(KST)
+    return now < until
+
+
+def available_raid_names(now: datetime | None = None) -> list[str]:
+    """지금 모집할 수 있는 레이드 이름만 반환합니다. (레이드 선택 메뉴용)"""
+    return [name for name in all_raid_names() if is_raid_available(name, now)]
 
 
 def category_of(raid_name: str) -> str | None:
