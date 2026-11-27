@@ -1,5 +1,3 @@
-# 모집·완료 기록과 남은 슬래시 명령. 순위 기능이 없어진 뒤에도 이 동작은 유지됩니다.
-
 from __future__ import annotations
 
 import json

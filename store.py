@@ -114,7 +114,6 @@ class RequestStore:
         self._save()
 
     def remove(self, request_id: str) -> None:
-        """잘못 만든 글을 지울 때. 기록 자체를 없앱니다."""
         if request_id in self._requests:
             del self._requests[request_id]
             self._save()

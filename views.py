@@ -787,9 +787,6 @@ class RequestView(discord.ui.View):
         req.completed_at = datetime.now(config.KST).isoformat(timespec="seconds")
         store.update(req)
 
-        # 참가자 기록(누가 어떤 역할/직업으로 참가했는지)은 store(requests.json)에
-        # 그대로 남습니다. 게시물 자체는 채널을 깔끔하게 유지하기 위해 완료 즉시
-        # 삭제합니다 (포럼이면 스레드 전체를 삭제).
         await interaction.response.defer()
         try:
             channel = interaction.channel
@@ -817,7 +814,6 @@ class RequestView(discord.ui.View):
             )
             return
 
-        # 기록에서 먼저 빼야, 글 삭제가 실패해도 모집 목록에는 안 남습니다.
         store.remove(req.id)
         await interaction.response.defer()
         try:
