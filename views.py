@@ -2,9 +2,8 @@
 # 버튼 / 셀렉트 메뉴 / 모달 등 모든 상호작용(UI) 컴포넌트를 모아둔 파일입니다.
 #
 # 흐름 (LOSTARK_API_KEY 설정 시):
-#   PanelView -> CharacterNameModal -> CharacterSelectView
-#     -> RequestBuilderView(아이템 레벨로 필터된 레이드/난이도 + 숙련도/날짜)
-#     -> DateTimeModal -> (역할 자동 확정 시) 요청 등록 / (아니면) RoleSelectView
+#   PanelView -> (저장된 대표 캐릭터 있으면) 원정대 셀렉트 / (없으면) CharacterNameModal
+#     -> CharacterSelectView -> RequestBuilderView ...
 # API 키가 없으면 기존처럼 RequestBuilderView에서 바로 시작합니다.
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ from lostark_api import (
     LostArkApiError,
     SiblingCharacter,
     fetch_siblings,
+    validate_character_name,
 )
 from raids import (
     all_raid_names,
@@ -36,6 +36,7 @@ from raids import (
     tag_name_of,
 )
 from store import PartyRequest, store
+from user_characters import user_characters
 
 WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"]
 
@@ -101,8 +102,8 @@ class PanelView(discord.ui.View):
             return
 
         if config.lostark_api_configured():
-            await interaction.response.send_modal(
-                CharacterNameModal(mode="request", category=self.category)
+            await begin_character_link(
+                interaction, mode="request", category=self.category
             )
             return
 
@@ -116,6 +117,157 @@ class PanelView(discord.ui.View):
 # ---------------------------------------------------------------------------
 # 1-1) 캐릭터명 모달 + 원정대 캐릭터 선택 (API 연동)
 # ---------------------------------------------------------------------------
+
+async def begin_character_link(
+    interaction: discord.Interaction,
+    *,
+    mode: str,
+    category: str = "레이드",
+    request_id: str | None = None,
+    join_role: str | None = None,
+    force_modal: bool = False,
+) -> None:
+    """대표 캐릭터가 저장돼 있으면 API로 바로 셀렉트를 열고, 없거나 실패하면 모달로 폴백합니다."""
+    saved = None if force_modal else user_characters.get(interaction.user.id)
+
+    if not saved:
+        if interaction.response.is_done():
+            await interaction.followup.send(
+                "대표 캐릭터를 등록하려면 아래 버튼을 눌러주세요.",
+                view=OpenCharacterNameModalView(
+                    author_id=interaction.user.id,
+                    mode=mode,
+                    category=category,
+                    request_id=request_id,
+                    join_role=join_role,
+                ),
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_modal(
+                CharacterNameModal(
+                    mode=mode,
+                    category=category,
+                    request_id=request_id,
+                    join_role=join_role,
+                )
+            )
+        return
+
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+
+    try:
+        siblings = await fetch_siblings(saved)
+    except LostArkApiError as e:
+        await interaction.followup.send(
+            f"❌ 저장된 대표 캐릭터로 조회하지 못했어요. 캐릭터명이 바뀌었거나 삭제됐을 수 있어요.\n"
+            f"{e.user_message}\n아래 버튼으로 다시 등록해주세요.",
+            view=OpenCharacterNameModalView(
+                author_id=interaction.user.id,
+                mode=mode,
+                category=category,
+                request_id=request_id,
+                join_role=join_role,
+            ),
+            ephemeral=True,
+        )
+        return
+
+    await _send_character_select(
+        interaction,
+        author_id=interaction.user.id,
+        mode=mode,
+        category=category,
+        siblings=siblings,
+        lookup_name=saved,
+        request_id=request_id,
+        join_role=join_role,
+        content=f"저장된 대표 캐릭터(**{saved}**) 원정대입니다. 아이템 레벨은 방금 API에서 가져온 값이에요.",
+    )
+
+
+async def _send_character_select(
+    interaction: discord.Interaction,
+    *,
+    author_id: int,
+    mode: str,
+    category: str,
+    siblings: list[SiblingCharacter],
+    lookup_name: str,
+    request_id: str | None,
+    join_role: str | None,
+    content: str,
+) -> None:
+    filtered = siblings
+    if mode == "join" and join_role:
+        filtered = [c for c in siblings if role_of(c.character_class) == join_role]
+        if not filtered:
+            await interaction.followup.send(
+                f"❌ 원정대에서 **{join_role}** 직업을 찾지 못했어요. "
+                "다른 캐릭터명으로 다시 등록하거나, 역할 버튼을 바꿔보세요.",
+                view=OpenCharacterNameModalView(
+                    author_id=author_id,
+                    mode=mode,
+                    category=category,
+                    request_id=request_id,
+                    join_role=join_role,
+                ),
+                ephemeral=True,
+            )
+            return
+
+    view = CharacterSelectView(
+        author_id=author_id,
+        mode=mode,
+        category=category,
+        siblings=filtered,
+        lookup_name=lookup_name,
+        request_id=request_id,
+        join_role=join_role,
+    )
+    if interaction.response.is_done():
+        await interaction.followup.send(content=content, view=view, ephemeral=True)
+    else:
+        await interaction.response.send_message(content=content, view=view, ephemeral=True)
+
+
+class OpenCharacterNameModalView(discord.ui.View):
+    """defer 이후에는 모달을 바로 못 띄우므로, 버튼으로 모달을 엽니다."""
+
+    def __init__(
+        self,
+        *,
+        author_id: int,
+        mode: str,
+        category: str,
+        request_id: str | None = None,
+        join_role: str | None = None,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.author_id = author_id
+        self.mode = mode
+        self.category = category
+        self.request_id = request_id
+        self.join_role = join_role
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("본인만 조작할 수 있어요.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="캐릭터명 입력", emoji="🧙", style=discord.ButtonStyle.primary)
+    async def open_modal(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(
+            CharacterNameModal(
+                mode=self.mode,
+                category=self.category,
+                request_id=self.request_id,
+                join_role=self.join_role,
+            )
+        )
+
 
 class CharacterNameModal(discord.ui.Modal):
     def __init__(
@@ -142,33 +294,28 @@ class CharacterNameModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         try:
-            siblings = await fetch_siblings(self.character_input.value)
+            lookup_name = validate_character_name(self.character_input.value)
+            siblings = await fetch_siblings(lookup_name)
         except LostArkApiError as e:
             await interaction.followup.send(f"❌ {e.user_message}", ephemeral=True)
             return
 
-        if self.mode == "join" and self.join_role:
-            siblings = [c for c in siblings if role_of(c.character_class) == self.join_role]
-            if not siblings:
-                await interaction.followup.send(
-                    f"❌ 원정대에서 **{self.join_role}** 직업을 찾지 못했어요. "
-                    "다른 캐릭터명으로 다시 시도하거나, 역할 버튼을 바꿔보세요.",
-                    ephemeral=True,
-                )
-                return
+        # 조회 기준명만 저장. 아이템 레벨은 저장하지 않음.
+        user_characters.set(interaction.user.id, lookup_name)
 
-        view = CharacterSelectView(
+        await _send_character_select(
+            interaction,
             author_id=interaction.user.id,
             mode=self.mode,
             category=self.category,
             siblings=siblings,
+            lookup_name=lookup_name,
             request_id=self.request_id,
             join_role=self.join_role,
-        )
-        await interaction.followup.send(
-            content="원정대 캐릭터를 선택해주세요.",
-            view=view,
-            ephemeral=True,
+            content=(
+                f"대표 캐릭터 **{lookup_name}** 으로 등록했어요. "
+                "원정대 캐릭터를 선택해주세요. (아이템 레벨은 API 최신값)"
+            ),
         )
 
 
@@ -180,6 +327,7 @@ class CharacterSelectView(discord.ui.View):
         mode: str,
         category: str,
         siblings: list[SiblingCharacter],
+        lookup_name: str,
         request_id: str | None = None,
         join_role: str | None = None,
     ) -> None:
@@ -187,17 +335,62 @@ class CharacterSelectView(discord.ui.View):
         self.author_id = author_id
         self.mode = mode
         self.category = category
-        # 아이템 레벨 높은 순, 디스코드 Select 옵션 상한 25개
+        # 아이템 레벨 높은 순, 디스코드 Select 옵션 상한 25개 (레벨은 항상 API 응답값)
         self.siblings = sorted(siblings, key=lambda c: c.item_level, reverse=True)[:25]
+        self.lookup_name = lookup_name
         self.request_id = request_id
         self.join_role = join_role
         self.add_item(CharacterSelect(self.siblings))
+        self.add_item(ReregisterCharacterButton())
+        self.add_item(ClearSavedCharacterButton())
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id:
             await interaction.response.send_message("본인만 조작할 수 있어요.", ephemeral=True)
             return False
         return True
+
+
+class ReregisterCharacterButton(discord.ui.Button):
+    def __init__(self) -> None:
+        super().__init__(
+            label="다른 캐릭터명으로 다시 등록",
+            emoji="🔄",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: CharacterSelectView = self.view  # type: ignore[assignment]
+        await interaction.response.send_modal(
+            CharacterNameModal(
+                mode=view.mode,
+                category=view.category,
+                request_id=view.request_id,
+                join_role=view.join_role,
+            )
+        )
+
+
+class ClearSavedCharacterButton(discord.ui.Button):
+    def __init__(self) -> None:
+        super().__init__(
+            label="대표 캐릭터 등록 해제",
+            emoji="🗑️",
+            style=discord.ButtonStyle.danger,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        view: CharacterSelectView = self.view  # type: ignore[assignment]
+        removed = user_characters.delete(interaction.user.id)
+        for item in view.children:
+            item.disabled = True
+        if removed:
+            msg = "대표 캐릭터 등록을 해제했어요. 다음에 모집/참가할 때 다시 입력하게 됩니다."
+        else:
+            msg = "저장된 대표 캐릭터가 없어요."
+        await interaction.response.edit_message(content=msg, view=view)
 
 
 class CharacterSelect(discord.ui.Select):
@@ -215,6 +408,7 @@ class CharacterSelect(discord.ui.Select):
             min_values=1,
             max_values=1,
             options=options,
+            row=0,
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
@@ -984,13 +1178,12 @@ async def handle_join_role_click(interaction: discord.Interaction, request_id: s
         return
 
     if config.lostark_api_configured():
-        await interaction.response.send_modal(
-            CharacterNameModal(
-                mode="join",
-                category=req.category,
-                request_id=request_id,
-                join_role=role,
-            )
+        await begin_character_link(
+            interaction,
+            mode="join",
+            category=req.category,
+            request_id=request_id,
+            join_role=role,
         )
         return
 
