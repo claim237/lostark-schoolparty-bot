@@ -1,33 +1,11 @@
-# ranking.py
-# 완료된 파티만 모아서 누적 참여 순위를 만들고, 매주 수요일 10:00(KST)에 채널에 올립니다.
-
 from __future__ import annotations
 
-import json
-import logging
-import os
-from datetime import datetime, time, timedelta
+from datetime import datetime
 
 import discord
 
 import config
-from store import DATA_FILE, PartyRequest, store
-
-log = logging.getLogger("schoolparty-bot")
-
-_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(DATA_FILE)), "ranking_state.json")
-
-
-def ranking_slot(now: datetime | None = None) -> str:
-    """지금 기준으로 가장 최근 수요일 10:00(KST)의 날짜. 그 시각이 아직 안 됐으면 지난주."""
-    now = now or datetime.now(config.KST)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=config.KST)
-    days_since_wed = (now.weekday() - 2) % 7
-    slot = now.replace(hour=10, minute=0, second=0, microsecond=0) - timedelta(days=days_since_wed)
-    if now < slot:
-        slot -= timedelta(days=7)
-    return slot.date().isoformat()
+from store import PartyRequest, store
 
 
 def tally(requests: list[PartyRequest]) -> tuple[dict[int, int], dict[int, str], int]:
@@ -52,24 +30,6 @@ def tally(requests: list[PartyRequest]) -> tuple[dict[int, int], dict[int, str],
         if req.requester_name:
             names[req.requester_id] = req.requester_name
     return counts, names, parties
-
-
-def _load_slot() -> str | None:
-    if not os.path.exists(_STATE_FILE):
-        return None
-    try:
-        with open(_STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f).get("slot")
-    except (json.JSONDecodeError, OSError):
-        return None
-
-
-def _save_slot(slot: str) -> None:
-    os.makedirs(os.path.dirname(_STATE_FILE), exist_ok=True)
-    tmp = f"{_STATE_FILE}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"slot": slot}, f)
-    os.replace(tmp, _STATE_FILE)
 
 
 async def _names_for(
@@ -103,7 +63,7 @@ async def _names_for(
 
 
 def format_ranking(counts: dict[int, int], names: dict[int, str], parties: int, slot: str) -> str:
-    year, month, day = slot.split("-")
+    _, month, day = slot.split("-")
     header = (
         f"🏆 완료 파티 누적 순위 ({int(month)}/{int(day)} 기준)\n"
         f"완료 버튼을 누른 파티만 집계해요. 완료된 파티 {parties}개."
@@ -125,46 +85,3 @@ async def current_ranking_text(bot: discord.Client, guild: discord.Guild | None 
     names = await _names_for(bot, guild, counts, known)
     today = datetime.now(config.KST).date().isoformat()
     return format_ranking(counts, names, parties, today)
-
-
-async def post_now(bot: discord.Client) -> str:
-    """순위 채널에 지금 바로 올린다. 수요일 자동 게시 일정은 건드리지 않는다."""
-    if not config.RANKING_CHANNEL_ID:
-        raise RuntimeError("RANKING_CHANNEL_ID가 없어요.")
-    counts, known, parties = tally(store.all_requests())
-    channel = bot.get_channel(config.RANKING_CHANNEL_ID)
-    if channel is None:
-        channel = await bot.fetch_channel(config.RANKING_CHANNEL_ID)
-    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-        raise RuntimeError("순위 채널에 글을 올릴 수 없어요.")
-    names = await _names_for(bot, channel.guild, counts, known)
-    today = datetime.now(config.KST).date().isoformat()
-    await channel.send(format_ranking(counts, names, parties, today))
-    return getattr(channel, "name", str(config.RANKING_CHANNEL_ID))
-
-
-async def post_if_due(bot: discord.Client) -> bool:
-    """이번 수요일 회차를 아직 안 올렸으면 올리고 True. 첫 실행은 올리지 않고 기준만 적어 둡니다."""
-    if not config.RANKING_CHANNEL_ID:
-        return False
-    slot = ranking_slot()
-    saved = _load_slot()
-    if saved is None:
-        _save_slot(slot)
-        log.info("순위 게시 기준일을 %s로 잡아 뒀어요. 다음 수요일 10시에 처음 올라갑니다.", slot)
-        return False
-    if saved == slot:
-        return False
-
-    counts, known, parties = tally(store.all_requests())
-    channel = bot.get_channel(config.RANKING_CHANNEL_ID)
-    if channel is None:
-        channel = await bot.fetch_channel(config.RANKING_CHANNEL_ID)
-    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-        log.error("순위 채널 %s을 찾을 수 없거나 글을 올릴 수 없는 채널이에요.", config.RANKING_CHANNEL_ID)
-        return False
-    names = await _names_for(bot, channel.guild, counts, known)
-    await channel.send(format_ranking(counts, names, parties, slot))
-    _save_slot(slot)
-    log.info("완료 파티 순위를 채널 %s에 올렸어요. (기준 %s)", config.RANKING_CHANNEL_ID, slot)
-    return True

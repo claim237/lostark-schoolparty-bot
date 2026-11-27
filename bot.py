@@ -6,8 +6,6 @@ from __future__ import annotations
 import logging
 
 import discord
-from datetime import time
-
 from discord import app_commands
 from discord.ext import commands, tasks
 
@@ -55,25 +53,10 @@ async def on_ready() -> None:
     except discord.HTTPException:
         log.exception("슬래시 커맨드 동기화에 실패했어요.")
 
-    if not weekly_ranking.is_running():
-        weekly_ranking.start()
     if not newbie_promotion.is_running():
         newbie_promotion.start()
 
     log.info("%s (id: %s) 로 로그인했습니다.", bot.user, bot.user.id if bot.user else "?")
-
-
-@tasks.loop(time=time(10, 0, tzinfo=config.KST))
-async def weekly_ranking() -> None:
-    try:
-        await ranking.post_if_due(bot)
-    except Exception:
-        log.exception("완료 파티 순위를 올리지 못했어요.")
-
-
-@weekly_ranking.before_loop
-async def before_weekly_ranking() -> None:
-    await bot.wait_until_ready()
 
 
 @tasks.loop(hours=1)
@@ -145,24 +128,6 @@ async def show_ranking(interaction: discord.Interaction) -> None:
     if len(text) > 1900:
         text = text[:1900] + "\n…(이하 생략)"
     await interaction.followup.send(text, ephemeral=True)
-
-
-@bot.tree.command(name="순위게시", description="[관리자] 완료 파티 순위를 순위 채널에 지금 올립니다.")
-@app_commands.checks.has_permissions(manage_guild=True)
-async def publish_ranking(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(ephemeral=True)
-    try:
-        channel_name = await ranking.post_now(bot)
-    except Exception:
-        log.exception("순위 게시에 실패했어요.")
-        await interaction.followup.send("순위 채널에 올리지 못했어요. 봇이 그 채널에 글을 쓸 수 있는지 확인해주세요.", ephemeral=True)
-        return
-    await interaction.followup.send(f"#{channel_name}에 순위를 올렸어요.", ephemeral=True)
-
-
-@publish_ranking.error
-async def publish_ranking_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
-    await _post_panel_error(interaction, error)
 
 
 @bot.tree.command(name="신입전환", description="[관리자] 신입 길드원 자동 전환을 테스트합니다. 기본은 미리보기만 해요.")
