@@ -101,3 +101,12 @@ RAIDS = {
 
 - 데이터는 `requests.json`에 저장됩니다. 봇을 재시작해도 모집중인 요청의 버튼은 계속 동작합니다.
 - 규모가 커지면 `store.py`를 SQLite 등으로 바꾸는 걸 권장합니다.
+
+## CI
+
+`master`로 들어오는 pull request와 `master` push에서 GitHub Actions 워크플로 `CI`가 실행됩니다.
+
+- Python 3.12에서 저장소의 `.py` 파일을 `compileall`로 컴파일합니다.
+- `test_*.py` 또는 `*_test.py`가 있으면 `unittest`로 실행합니다. 없으면 건너뜁니다.
+- Ruff `0.17.6`으로 `E9`, `F63`, `F7`, `F82`만 검사합니다.
+- `docker build`로 `Dockerfile` 이미지를 만듭니다. 레지스트리에 push하지 않습니다.
