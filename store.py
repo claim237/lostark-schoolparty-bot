@@ -34,11 +34,15 @@ class PartyRequest:
     category: str = "레이드"
     requester_role: str = ""  # 요청자 역할: "딜러" / "서포터"
     requester_class: str = ""  # 요청자 직업: "버서커" / "바드" 등
+    requester_character: str = ""  # 요청자 캐릭터명 (API 연동 시)
+    requester_item_level: float | None = None  # 요청자 아이템 레벨 (API 연동 시)
     participant_ids: list[int] = field(default_factory=list)
     # 동참한 사람들의 역할/직업. key는 user_id를 문자열로 바꾼 값입니다 (JSON은 dict의 key로
     # 정수를 쓸 수 없어서 str로 저장합니다).
     participant_roles: dict[str, str] = field(default_factory=dict)
     participant_classes: dict[str, str] = field(default_factory=dict)
+    participant_characters: dict[str, str] = field(default_factory=dict)
+    participant_item_levels: dict[str, float] = field(default_factory=dict)
     channel_id: Optional[int] = None
     message_id: Optional[int] = None
     guild_id: Optional[int] = None

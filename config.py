@@ -12,6 +12,15 @@ load_dotenv()
 
 DISCORD_TOKEN: str = os.environ.get("DISCORD_TOKEN", "")
 
+# 로스트아크 오픈 API JWT. 비어 있으면 캐릭터 연동(원정대 조회)을 쓰지 않고 기존 수동 선택 흐름을 씁니다.
+# 이 값은 로그·에러 메시지·임베드에 절대 출력하지 마세요.
+LOSTARK_API_KEY: str = os.environ.get("LOSTARK_API_KEY", "").strip()
+
+
+def lostark_api_configured() -> bool:
+    return bool(LOSTARK_API_KEY)
+
+
 # 요청 가능 여부를 판단할 "캐릭터 인증 완료" 역할 이름.
 # 스크린샷의 "캐릭터 인증(인증O)이 완료된 유저만 요청 가능합니다" 안내에 대응합니다.
 VERIFIED_ROLE_NAME: str = os.environ.get("VERIFIED_ROLE_NAME", "인증완료")

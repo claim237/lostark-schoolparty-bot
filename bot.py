@@ -14,6 +14,7 @@ import config
 import embeds
 import promotion
 from store import store
+from user_characters import user_characters
 from views import PanelView, RequestView, ensure_raid_tags, refresh_request_message
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
@@ -113,6 +114,24 @@ async def post_school_panel(interaction: discord.Interaction) -> None:
 @post_school_panel.error
 async def post_school_panel_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
     await _post_panel_error(interaction, error)
+
+
+@bot.tree.command(
+    name="캐릭터등록해제",
+    description="저장해 둔 내 대표 캐릭터 등록을 해제합니다. (본인 데이터만)",
+)
+async def clear_saved_character(interaction: discord.Interaction) -> None:
+    removed = user_characters.delete(interaction.user.id)
+    if removed:
+        await interaction.response.send_message(
+            "대표 캐릭터 등록을 해제했어요. 다음에 모집/참가할 때 다시 입력하게 됩니다.",
+            ephemeral=True,
+        )
+    else:
+        await interaction.response.send_message(
+            "저장된 대표 캐릭터가 없어요.",
+            ephemeral=True,
+        )
 
 
 @bot.tree.command(name="신입전환", description="[관리자] 신입 길드원 자동 전환을 테스트합니다. 기본은 미리보기만 해요.")

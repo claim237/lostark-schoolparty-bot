@@ -42,6 +42,14 @@ def classes_of(role: str) -> list[str]:
     return CLASSES.get(role, [])
 
 
+def role_of(klass: str) -> str | None:
+    """직업 이름으로 역할(딜러/서포터)을 찾습니다. 목록에 없으면 None."""
+    for role, classes in CLASSES.items():
+        if klass in classes:
+            return role
+    return None
+
+
 def class_option_groups(role: str) -> list[list[str]]:
     """role의 직업 목록을, 디스코드 셀렉트 메뉴 하나에 들어갈 수 있는 25개 이하의
     그룹들로 나눠서 반환합니다. 25개 이하면 그룹이 하나뿐입니다(기존과 동일하게
