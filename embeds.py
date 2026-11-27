@@ -25,10 +25,16 @@ def panel_embed(category: str = "레이드") -> discord.Embed:
     lines = []
     if config.REQUIRE_VERIFIED_ROLE:
         lines.append("• 캐릭터 인증(인증O)이 완료된 유저만 요청 가능합니다.")
-    lines += [
-        f"• {category}요청하기 - {category}/난이도/날짜 선택 - 시간입력 - 딜러/서폿 선택 - "
-        "직업선택 - ★[완료]까지 눌러주셔야 신청 완료됩니다!★",
-    ]
+    if config.lostark_api_configured():
+        lines.append(
+            f"• {category}요청하기 - 캐릭터명 입력 - 원정대 캐릭터 선택 - "
+            f"{category}/난이도(아이템 레벨 가능분)/숙련도/날짜 - 시간입력 - ★[완료]!★"
+        )
+    else:
+        lines.append(
+            f"• {category}요청하기 - {category}/난이도/날짜 선택 - 시간입력 - 딜러/서폿 선택 - "
+            "직업선택 - ★[완료]까지 눌러주셔야 신청 완료됩니다!★"
+        )
     if category == "학원팟":
         # 학원팟 패널은 아래 "학원팟 또는 숙제팟 노쇼..." 문구가 노쇼 안내를 겸하기 때문에,
         # 레이드 패널에만 있는 일반 노쇼 문구는 중복이라 뺍니다.
@@ -54,6 +60,9 @@ def builder_embed(
     dates: list[str],
     category: str = "레이드",
     skill_level: str | None = None,
+    character: str | None = None,
+    item_level: float | None = None,
+    klass: str | None = None,
 ) -> discord.Embed:
     """스크린샷 2번과 같은, 요청을 만드는 중인 사용자에게 보여주는 진행 상태 embed."""
     embed = discord.Embed(title=f"📋 {category} 요청", color=discord.Color.blurple())
@@ -69,6 +78,16 @@ def builder_embed(
         date_lines = MISSELECTED
     embed.add_field(name="📅 날짜", value=date_lines, inline=False)
 
+    if character or klass or item_level is not None:
+        parts: list[str] = []
+        if character:
+            parts.append(character)
+        if klass:
+            parts.append(klass)
+        if item_level is not None:
+            parts.append(f"아이템 {item_level:.0f}")
+        embed.add_field(name="🧙 캐릭터", value=" · ".join(parts) or MISSELECTED, inline=False)
+
     if raid and difficulty and skill_level and dates:
         embed.set_footer(text="모두 선택되었습니다. ▶ 다음 버튼을 눌러 시간을 입력하세요.")
     else:
@@ -82,13 +101,22 @@ ROLE_EMOJI = {
 }
 
 
-def _fmt_role_class(role: str, klass: str = "") -> str:
-    """"⚔️ 딜러 · 배틀마스터" 같은 형식으로 역할+직업을 합쳐줍니다. 직업이 없으면 역할만."""
+def _fmt_role_class(
+    role: str,
+    klass: str = "",
+    character: str = "",
+    item_level: float | None = None,
+) -> str:
+    """"⚔️ 딜러 · 배틀마스터 · 캐릭명 (1670.0)" 형식으로 역할/직업/캐릭터를 합칩니다."""
     if not role:
         return MISSELECTED
     label = f"{ROLE_EMOJI.get(role, '')} {role}".strip()
     if klass:
         label += f" · {klass}"
+    if character:
+        label += f" · {character}"
+    if item_level is not None:
+        label += f" ({item_level:.0f})"
     return label
 
 
@@ -100,6 +128,8 @@ def role_select_embed(
     klass: str | None = None,
     category: str = "레이드",
     skill_level: str | None = None,
+    character: str | None = None,
+    item_level: float | None = None,
 ) -> discord.Embed:
     """시간 입력까지 끝낸 뒤, 마지막으로 역할(딜러/서포터)과 직업을 고르라고 보여주는 embed."""
     embed = discord.Embed(
@@ -115,7 +145,7 @@ def role_select_embed(
     embed.add_field(name="📅 희망 일정", value=date_lines or MISSELECTED, inline=False)
     embed.add_field(
         name="🧑‍🤝‍🧑 역할 / 직업",
-        value=_fmt_role_class(role or "", klass or ""),
+        value=_fmt_role_class(role or "", klass or "", character or "", item_level),
         inline=False,
     )
     if role and klass:
@@ -136,7 +166,12 @@ def almost_done_embed(req: PartyRequest, jump_url: str, similar_count: int = 0) 
     embed.add_field(name="🧠 숙련도", value=req.skill_level or MISSELECTED, inline=True)
     embed.add_field(
         name="🧑‍🤝‍🧑 역할 / 직업",
-        value=_fmt_role_class(req.requester_role, req.requester_class),
+        value=_fmt_role_class(
+            req.requester_role,
+            req.requester_class,
+            req.requester_character,
+            req.requester_item_level,
+        ),
         inline=True,
     )
     date_lines = "\n".join(f"• {s}" for s in req.candidate_slots)
@@ -189,13 +224,40 @@ def request_embed(req: PartyRequest) -> discord.Embed:
     dealers: list[str] = []
     supporters: list[str] = []
 
-    def _bucket(uid: int, role: str, klass: str) -> None:
-        entry = f"<@{uid}>" + (f"\n　{klass}" if klass else "")
+    def _bucket(
+        uid: int,
+        role: str,
+        klass: str,
+        character: str = "",
+        item_level: float | None = None,
+    ) -> None:
+        detail_parts: list[str] = []
+        if klass:
+            detail_parts.append(klass)
+        if character:
+            detail_parts.append(character)
+        if item_level is not None:
+            detail_parts.append(f"{item_level:.0f}")
+        detail = " · ".join(detail_parts)
+        entry = f"<@{uid}>" + (f"\n　{detail}" if detail else "")
         (supporters if role == "서포터" else dealers).append(entry)
 
-    _bucket(req.requester_id, req.requester_role, req.requester_class)
+    _bucket(
+        req.requester_id,
+        req.requester_role,
+        req.requester_class,
+        req.requester_character,
+        req.requester_item_level,
+    )
     for pid in req.participant_ids:
-        _bucket(pid, req.participant_roles.get(str(pid), ""), req.participant_classes.get(str(pid), ""))
+        key = str(pid)
+        _bucket(
+            pid,
+            req.participant_roles.get(key, ""),
+            req.participant_classes.get(key, ""),
+            req.participant_characters.get(key, ""),
+            req.participant_item_levels.get(key),
+        )
 
     lines: list[str] = [
         f"공격대 생성자 : <@{req.requester_id}>",

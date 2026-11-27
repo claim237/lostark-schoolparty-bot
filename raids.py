@@ -113,6 +113,51 @@ def difficulties_of(raid_name: str) -> list[str]:
     return []
 
 
+# 레이드·난이도별 입장 최소 아이템 레벨.
+# TODO: 시즌/밸런스 패치마다 공식 가이드와 값이 맞는지 운영자가 확인·갱신하세요.
+# 아래 값은 2026년 공개 자료(공식 가이드·뉴스룸·커뮤니티 정리) 기준 초안입니다.
+MIN_ITEM_LEVEL: dict[str, dict[str, float]] = {
+    "4막: 파멸의 성채": {"노말": 1700, "하드": 1720},
+    "종막: 최후의 날": {
+        "노말": 1710,
+        "하드": 1730,
+        # TODO: 더 퍼스트 입장 레벨 공식 수치 재확인 필요
+        "더 퍼스트": 1730,
+    },
+    "(이벤트) 3막 익스트림": {"노말": 1730, "하드": 1770, "나이트메어": 1780},
+    "(이벤트) 종막 익스트림": {"노말": 1730, "하드": 1770, "나이트메어": 1780},
+    "고통의 마녀, 세르카": {"노말": 1710, "하드": 1730, "나이트메어": 1740},
+    "죽음의 계율자, 벨가르딘": {"노말": 1750, "하드": 1770, "나이트메어": 1780},
+    "지평의 성당": {"1단계": 1700, "2단계": 1720, "3단계": 1750},
+}
+
+
+def min_item_level_of(raid_name: str, difficulty: str) -> float | None:
+    return MIN_ITEM_LEVEL.get(raid_name, {}).get(difficulty)
+
+
+def difficulties_for_item_level(raid_name: str, item_level: float) -> list[str]:
+    """아이템 레벨로 입장 가능한 난이도만 반환합니다. 표에 없는 난이도는 통과시킵니다."""
+    mins = MIN_ITEM_LEVEL.get(raid_name, {})
+    out: list[str] = []
+    for diff in difficulties_of(raid_name):
+        required = mins.get(diff)
+        if required is None or item_level >= required:
+            out.append(diff)
+    return out
+
+
+def available_raid_names_for_item_level(
+    item_level: float, now: datetime | None = None
+) -> list[str]:
+    """모집 가능하고, 입장 가능한 난이도가 하나라도 있는 레이드만 반환합니다."""
+    return [
+        name
+        for name in available_raid_names(now)
+        if difficulties_for_item_level(name, item_level)
+    ]
+
+
 def party_size_of(raid_name: str) -> int:
     """레이드의 최대 인원(요청자 본인 포함, 난이도 상관없이 동일)을 반환합니다."""
     return PARTY_SIZE.get(raid_name, PARTY_SIZE_DEFAULT)
