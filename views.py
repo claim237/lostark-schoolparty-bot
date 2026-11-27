@@ -30,6 +30,8 @@ from raids import (
     category_of,
     difficulties_for_item_level,
     difficulties_of,
+    filter_characters_for_raid,
+    is_item_level_eligible,
     min_item_level_of,
     party_size_of,
     role_caps_of,
@@ -199,22 +201,54 @@ async def _send_character_select(
     join_role: str | None,
     content: str,
 ) -> None:
-    filtered = siblings
+    filtered: list[SiblingCharacter] = list(siblings)
+    fallback = OpenCharacterNameModalView(
+        author_id=author_id,
+        mode=mode,
+        category=category,
+        request_id=request_id,
+        join_role=join_role,
+    )
+
+    # 참가: store에 저장된 모집의 raid/difficulty를 기준으로 필터 (생성 흐름과 동일 판정)
+    join_raid: str | None = None
+    join_difficulty: str | None = None
+    if mode == "join" and request_id:
+        req = store.get(request_id)
+        if req is None or req.status == "완료":
+            await interaction.followup.send(
+                "이미 완료됐거나 사라진 요청이라 참가할 수 없어요.",
+                ephemeral=True,
+            )
+            return
+        join_raid = req.raid
+        join_difficulty = req.difficulty
+
     if mode == "join" and join_role:
-        filtered = [c for c in siblings if role_of(c.character_class) == join_role]
+        filtered = [c for c in filtered if role_of(c.character_class) == join_role]
         if not filtered:
             await interaction.followup.send(
                 f"❌ 원정대에서 **{join_role}** 직업을 찾지 못했어요. "
                 "다른 캐릭터명으로 다시 등록하거나, 역할 버튼을 바꿔보세요.",
-                view=OpenCharacterNameModalView(
-                    author_id=author_id,
-                    mode=mode,
-                    category=category,
-                    request_id=request_id,
-                    join_role=join_role,
-                ),
+                view=fallback,
                 ephemeral=True,
             )
+            return
+
+    if mode == "join" and join_raid is not None and join_difficulty is not None:
+        required = min_item_level_of(join_raid, join_difficulty)
+        filtered = filter_characters_for_raid(filtered, join_raid, join_difficulty)
+        if not filtered:
+            if required is None:
+                msg = (
+                    f"❌ **{join_raid} {join_difficulty}**에 입장 가능한 캐릭터가 원정대에 없어요."
+                )
+            else:
+                msg = (
+                    f"❌ **{join_raid} {join_difficulty}** 입장에는 아이템 레벨 "
+                    f"**{required:.0f}** 이상이 필요해요. 조건에 맞는 캐릭터가 원정대에 없어요."
+                )
+            await interaction.followup.send(msg, view=fallback, ephemeral=True)
             return
 
     view = CharacterSelectView(
@@ -1349,14 +1383,15 @@ async def finish_join_with_character(
         )
         return
 
-    required = min_item_level_of(req.raid, req.difficulty)
-    if required is not None and character.item_level < required:
+    if not is_item_level_eligible(req.raid, req.difficulty, character.item_level):
+        required = min_item_level_of(req.raid, req.difficulty)
         for item in select_view.children:
             item.disabled = True
+        req_text = f"{required:.0f}" if required is not None else "?"
         await interaction.edit_original_response(
             content=(
                 f"❌ **{character.character_name}** 아이템 레벨 {character.item_level:.0f}로는 "
-                f"**{req.raid} {req.difficulty}**(최소 {required:.0f})에 입장할 수 없어요."
+                f"**{req.raid} {req.difficulty}**(최소 {req_text})에 입장할 수 없어요."
             ),
             view=select_view,
         )
