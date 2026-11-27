@@ -133,18 +133,25 @@ MIN_ITEM_LEVEL: dict[str, dict[str, float]] = {
 
 
 def min_item_level_of(raid_name: str, difficulty: str) -> float | None:
-    return MIN_ITEM_LEVEL.get(raid_name, {}).get(difficulty)
+    """레이드·난이도 문자열은 strip 후 조회합니다. (저장 JSON 공백 등에도 안전하게)"""
+    raid = (raid_name or "").strip()
+    diff = (difficulty or "").strip()
+    return MIN_ITEM_LEVEL.get(raid, {}).get(diff)
+
+
+def is_item_level_eligible(raid_name: str, difficulty: str, item_level: float) -> bool:
+    """생성(레이드 필터)과 참가(캐릭터 필터)가 공유하는 입장 가능 여부 판정."""
+    required = min_item_level_of(raid_name, difficulty)
+    return required is None or item_level >= required
 
 
 def difficulties_for_item_level(raid_name: str, item_level: float) -> list[str]:
     """아이템 레벨로 입장 가능한 난이도만 반환합니다. 표에 없는 난이도는 통과시킵니다."""
-    mins = MIN_ITEM_LEVEL.get(raid_name, {})
-    out: list[str] = []
-    for diff in difficulties_of(raid_name):
-        required = mins.get(diff)
-        if required is None or item_level >= required:
-            out.append(diff)
-    return out
+    return [
+        diff
+        for diff in difficulties_of(raid_name)
+        if is_item_level_eligible(raid_name, diff, item_level)
+    ]
 
 
 def available_raid_names_for_item_level(
@@ -155,6 +162,22 @@ def available_raid_names_for_item_level(
         name
         for name in available_raid_names(now)
         if difficulties_for_item_level(name, item_level)
+    ]
+
+
+def filter_characters_for_raid(
+    characters: list,
+    raid_name: str,
+    difficulty: str,
+    *,
+    item_level_attr: str = "item_level",
+) -> list:
+    """원정대 캐릭터 목록에서 해당 레이드·난이도 최소 아이템 레벨 이상만 남깁니다.
+    characters 항목은 item_level(또는 item_level_attr) 속성을 가진 객체여야 합니다."""
+    return [
+        c
+        for c in characters
+        if is_item_level_eligible(raid_name, difficulty, float(getattr(c, item_level_attr)))
     ]
 
 
