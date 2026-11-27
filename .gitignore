@@ -9,5 +9,3 @@ __pycache__/
 *.pyc
 .venv/
 venv/
-
-ranking_state.json
