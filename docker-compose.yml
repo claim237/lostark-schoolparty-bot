@@ -7,9 +7,11 @@ services:
     # 서버가 재부팅되거나 봇이 크래시해도 자동으로 다시 뜹니다. 24시간 구동의 핵심.
     restart: unless-stopped
 
-    # 토큰 등 설정은 .env 파일에서 읽습니다. (.env는 절대 깃허브에 올리지 마세요)
+    # 토큰은 env_file 로 컨테이너에 들어갑니다. docker compose --env-file 은
+    # 이 목록을 바꾸지 못하고, 컴포즈 파일의 ${} 치환에만 쓰입니다.
+    # 배포는 BOT_ENV_FILE=/opt/ghrunner/deploy/.env 를 넘기고, 작업 디렉터리에는 복사하지 않습니다.
     env_file:
-      - .env
+      - ${BOT_ENV_FILE:-.env}
 
     # 요청 데이터를 컨테이너 밖에 보관 → 봇을 업데이트해도 기존 요청이 유지됩니다.
     volumes:
@@ -24,3 +26,7 @@ services:
 
 volumes:
   bot-data:
+    # 수동으로 복구한 볼륨이다. 프로젝트 이름이 달라도 이 이름만 쓴다.
+    # external 이라 Compose 가 빈 볼륨을 만들지 않고, 없으면 실패한다.
+    name: lostark-schoolparty-bot_bot-data
+    external: true

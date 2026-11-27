@@ -110,3 +110,5 @@ RAIDS = {
 - `test_*.py` 또는 `*_test.py`가 있으면 `unittest`로 실행합니다. 없으면 건너뜁니다.
 - Ruff `0.17.6`으로 `E9`, `F63`, `F7`, `F82`만 검사합니다.
 - `docker build`로 `Dockerfile` 이미지를 만듭니다. 레지스트리에 push하지 않습니다.
+
+`master` push에서 위 CI가 성공하면 같은 워크플로의 `deploy` 잡이 홈서버 self-hosted runner(`homeserver`)에서 기존 컨테이너와 데이터 볼륨을 재사용해 봇을 다시 올립니다. pull request에서는 그 러너를 쓰지 않습니다. 서버에서 한 번 할 준비와 롤백은 [DEPLOY.md](DEPLOY.md)의 홈서버 자동 배포를 보세요.
