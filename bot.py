@@ -6,7 +6,6 @@ from __future__ import annotations
 import logging
 
 import discord
-from datetime import time
 
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -14,7 +13,6 @@ from discord.ext import commands, tasks
 import config
 import embeds
 import promotion
-import ranking
 from store import store
 from views import PanelView, RequestView, ensure_raid_tags, refresh_request_message
 
@@ -55,25 +53,10 @@ async def on_ready() -> None:
     except discord.HTTPException:
         log.exception("슬래시 커맨드 동기화에 실패했어요.")
 
-    if not weekly_ranking.is_running():
-        weekly_ranking.start()
     if not newbie_promotion.is_running():
         newbie_promotion.start()
 
     log.info("%s (id: %s) 로 로그인했습니다.", bot.user, bot.user.id if bot.user else "?")
-
-
-@tasks.loop(time=time(10, 0, tzinfo=config.KST))
-async def weekly_ranking() -> None:
-    try:
-        await ranking.post_if_due(bot)
-    except Exception:
-        log.exception("완료 파티 순위를 올리지 못했어요.")
-
-
-@weekly_ranking.before_loop
-async def before_weekly_ranking() -> None:
-    await bot.wait_until_ready()
 
 
 @tasks.loop(hours=1)
@@ -129,39 +112,6 @@ async def post_school_panel(interaction: discord.Interaction) -> None:
 
 @post_school_panel.error
 async def post_school_panel_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
-    await _post_panel_error(interaction, error)
-
-
-@bot.tree.command(name="순위", description="완료된 파티 누적 순위를 지금 확인합니다. 본인에게만 보여요.")
-async def show_ranking(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(ephemeral=True)
-    try:
-        text = await ranking.current_ranking_text(bot, interaction.guild)
-    except Exception:
-        log.exception("순위 조회에 실패했어요.")
-        await interaction.followup.send("순위를 불러오지 못했어요. 잠시 뒤 다시 시도해주세요.", ephemeral=True)
-        return
-    # 디스코드 메시지 한도는 2000자입니다.
-    if len(text) > 1900:
-        text = text[:1900] + "\n…(이하 생략)"
-    await interaction.followup.send(text, ephemeral=True)
-
-
-@bot.tree.command(name="순위게시", description="[관리자] 완료 파티 순위를 순위 채널에 지금 올립니다.")
-@app_commands.checks.has_permissions(manage_guild=True)
-async def publish_ranking(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(ephemeral=True)
-    try:
-        channel_name = await ranking.post_now(bot)
-    except Exception:
-        log.exception("순위 게시에 실패했어요.")
-        await interaction.followup.send("순위 채널에 올리지 못했어요. 봇이 그 채널에 글을 쓸 수 있는지 확인해주세요.", ephemeral=True)
-        return
-    await interaction.followup.send(f"#{channel_name}에 순위를 올렸어요.", ephemeral=True)
-
-
-@publish_ranking.error
-async def publish_ranking_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
     await _post_panel_error(interaction, error)
 
 

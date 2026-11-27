@@ -37,10 +37,6 @@ MAX_DATE_SELECTIONS: int = int(os.environ.get("MAX_DATE_SELECTIONS", "5"))
 
 KST = ZoneInfo("Asia/Seoul")
 
-# 완료 파티 순위를 올릴 채널. 매주 수요일 10:00 (KST)에 한 번 올라갑니다.
-_ranking_channel_id = os.environ.get("RANKING_CHANNEL_ID", "1554386122107392071").strip()
-RANKING_CHANNEL_ID: int | None = int(_ranking_channel_id) if _ranking_channel_id else None
-
 # 신입 길드원 자동 전환. 서버에 들어온 지 이 일수가 지나면 '신입 길드원'을 빼고 '길드원'을 붙입니다.
 # 0으로 두면 자동 전환을 끕니다.
 NEWBIE_PROMOTE_DAYS: int = int(os.environ.get("NEWBIE_PROMOTE_DAYS", "7"))
