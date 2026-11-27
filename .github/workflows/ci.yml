@@ -11,14 +11,13 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   ci:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: ci-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,3 +55,167 @@ jobs:
 
       - name: Build the Docker image
         run: docker build --tag lostark-schoolparty-bot:ci .
+
+  # pull_request must not schedule the homeserver runner. The job-level if
+  # skips it, and the shell guard below refuses again if that if is removed.
+  deploy:
+    needs: ci
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+    runs-on: [self-hosted, homeserver]
+    environment: production
+    timeout-minutes: 30
+    concurrency:
+      group: deploy-homeserver
+      cancel-in-progress: false
+    env:
+      BOT_ENV_FILE: /opt/ghrunner/deploy/.env
+      COMPOSE_PROJECT_NAME: lostark-schoolparty-bot
+      BOT_VOLUME_NAME: lostark-schoolparty-bot_bot-data
+      BOT_CONTAINER_NAME: schoolparty-bot
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          clean: true
+
+      - name: Check the deploy env file
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" != "push" ] || [ "${GITHUB_REF}" != "refs/heads/master" ]; then
+            echo "Refusing to deploy: only a push to refs/heads/master may deploy."
+            exit 1
+          fi
+          if [ -z "${GITHUB_WORKSPACE:-}" ] || [ "${GITHUB_WORKSPACE}" = "/" ]; then
+            echo "Refusing to deploy: GITHUB_WORKSPACE is missing."
+            exit 1
+          fi
+          rm -f "${GITHUB_WORKSPACE}/.env"
+          src=${BOT_ENV_FILE:?}
+          dir=$(dirname "$src")
+          if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+            echo "Refusing to deploy: ${dir} must be a real directory."
+            exit 1
+          fi
+          if [ -L "$src" ] || [ ! -f "$src" ]; then
+            echo "Refusing to deploy: ${src} must be a regular file."
+            exit 1
+          fi
+          owner=$(stat -c '%U' "$src")
+          group=$(stat -c '%G' "$src")
+          mode=$(stat -c '%a' "$src")
+          if [ "$owner" != "ghrunner" ] || [ "$group" != "ghrunner" ] || [ "$mode" != "600" ]; then
+            echo "Refusing to deploy: ${src} must be ghrunner:ghrunner mode 600 (found ${owner}:${group} ${mode})."
+            exit 1
+          fi
+          dir_owner=$(stat -c '%U' "$dir")
+          dir_mode=$(stat -c '%a' "$dir")
+          if [ "$dir_owner" != "ghrunner" ]; then
+            echo "Refusing to deploy: ${dir} must be owned by ghrunner (found ${dir_owner})."
+            exit 1
+          fi
+          # 022 is group-write and other-write. 700 and 755 pass. 775 and 777 do not.
+          if [ $((8#$dir_mode & 022)) -ne 0 ]; then
+            echo "Refusing to deploy: ${dir} mode ${dir_mode} is writable by group or others."
+            exit 1
+          fi
+          if command -v getfacl >/dev/null 2>&1; then
+            for path in "$dir" "$src"; do
+              acls=$(getfacl -c "$path") || {
+                echo "Refusing to deploy: could not read ACLs on ${path}."
+                exit 1
+              }
+              if printf '%s\n' "$acls" | grep -E '^(user|group):[^:]' >/dev/null; then
+                echo "Refusing to deploy: ${path} has a named ACL entry."
+                exit 1
+              fi
+            done
+          fi
+          if [ ! -s "$src" ]; then
+            echo "Refusing to deploy: ${src} is empty."
+            exit 1
+          fi
+          if git -C "$GITHUB_WORKSPACE" ls-files --error-unmatch -- .env >/dev/null 2>&1; then
+            echo "Refusing to deploy: .env is tracked in git."
+            exit 1
+          fi
+          echo "Using ${src} (mode ${mode}, owner ${owner}). The file stays outside the workspace."
+
+      - name: Deploy with Docker Compose
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" != "push" ] || [ "${GITHUB_REF}" != "refs/heads/master" ]; then
+            echo "Refusing to deploy: only a push to refs/heads/master may deploy."
+            exit 1
+          fi
+          volume=${BOT_VOLUME_NAME:?}
+          container=${BOT_CONTAINER_NAME:?}
+          if [ -e "${GITHUB_WORKSPACE}/.env" ] || [ -L "${GITHUB_WORKSPACE}/.env" ]; then
+            echo "Refusing to deploy: ${GITHUB_WORKSPACE}/.env exists. The token file must stay outside the workspace."
+            exit 1
+          fi
+          if ! docker volume inspect "$volume" >/dev/null 2>&1; then
+            echo "Refusing to deploy: volume ${volume} does not exist. This job will not create an empty data volume."
+            exit 1
+          fi
+          if docker container inspect "$container" >/dev/null 2>&1; then
+            project=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$container")
+            if [ "$project" != "lostark-schoolparty-bot" ]; then
+              echo "Refusing to deploy: ${container} is compose project '${project:-none}', expected lostark-schoolparty-bot."
+              exit 1
+            fi
+          fi
+          docker compose version
+          docker compose -p lostark-schoolparty-bot up -d --build --remove-orphans
+
+      - name: Check the container is running
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=${BOT_CONTAINER_NAME:?}
+          volume=${BOT_VOLUME_NAME:?}
+          status=missing
+          deadline=$((SECONDS + 30))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if status=$(docker inspect --format '{{.State.Status}}' "$name" 2>/dev/null); then
+              if [ "$status" = "running" ]; then
+                break
+              fi
+            else
+              status=missing
+            fi
+            sleep 2
+          done
+          if [ "$status" != "running" ]; then
+            echo "Container ${name} is ${status}; expected running."
+            exit 1
+          fi
+          sleep 3
+          status=$(docker inspect --format '{{.State.Status}}' "$name")
+          if [ "$status" != "running" ]; then
+            echo "Container ${name} left the running state (${status})."
+            exit 1
+          fi
+          mounted=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$name")
+          if [ "$mounted" != "$volume" ]; then
+            echo "Container ${name} has /data on '${mounted:-none}', expected ${volume}."
+            exit 1
+          fi
+          echo "Container ${name} is running and /data is ${volume}."
+
+      - name: Prune dangling images
+        shell: bash
+        run: docker image prune -f
+
+      - name: Remove a workspace env file
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GITHUB_WORKSPACE:-}" ] || [ "${GITHUB_WORKSPACE}" = "/" ]; then
+            echo "Refusing to clean up: GITHUB_WORKSPACE is missing."
+            exit 1
+          fi
+          rm -f "${GITHUB_WORKSPACE}/.env"

@@ -1,5 +1,66 @@
 # 무료로 24시간 돌리기
 
+운영 봇은 소유자의 Ubuntu 홈서버에서 돌아갑니다. `master`에 push되고 CI가 통과하면 GitHub Actions `deploy` 잡이 그 서버에서 다시 올립니다. 아래 Oracle / GCP 안내는 서버가 없을 때의 대안입니다.
+
+## 홈서버 자동 배포
+
+Runner는 이 저장소에만 등록되어 있습니다. 이름과 라벨은 `homeserver`, 프로세스는 systemd로 도는 `ghrunner`(nologin, sudo 없음, `docker` 그룹, 홈 `/opt/ghrunner`)입니다. 등록은 끝난 상태이니 다시 만들지 않습니다.
+
+`deploy` 잡은 `push`이고 ref가 `refs/heads/master`일 때만 실행됩니다. `pull_request`에서는 self-hosted runner를 스케줄하지 않습니다. `ci` 잡은 계속 GitHub 호스트 `ubuntu-latest`입니다. GitHub `environment: production`만 걸어 두었고, Actions 시크릿은 쓰지 않습니다. 배포 전에 승인을 걸고 싶으면 그 환경에 required reviewer를 추가하면 됩니다.
+
+### 서버에서 한 번만
+
+토큰 파일은 저장소와 러너 작업 디렉터리에 두지 않습니다. `ghrunner`만 읽는 고정 경로에 둡니다.
+
+```bash
+sudo mkdir -p /opt/ghrunner/deploy
+sudo chown ghrunner:ghrunner /opt/ghrunner/deploy
+sudo chmod 700 /opt/ghrunner/deploy
+sudo install -m 600 -o ghrunner -g ghrunner /실제/경로/.env /opt/ghrunner/deploy/.env
+```
+
+워크플로는 이 파일이 일반 파일이고, 소유자/그룹이 `ghrunner`, 모드가 `600`이며, 디렉터리가 `ghrunner` 소유이고 그룹·다른 사용자에게 쓰기가 열려 있지 않을 때만 배포합니다. 심볼릭 링크와 named ACL은 거부합니다.
+
+`docker-compose.yml`의 `env_file`이 컨테이너 환경변수입니다. `docker compose --env-file`은 컴포즈 파일 안의 `${}` 치환용이라 토큰을 컨테이너에 넣지 못합니다. 그래서 배포 잡은 `BOT_ENV_FILE=/opt/ghrunner/deploy/.env`로 그 경로를 직접 가리킵니다. 작업 디렉터리로 복사하지 않습니다. 그래도 워크스페이스에 `.env`가 생기면 배포를 거부하고, 잡이 끝나면 그 파일을 지웁니다. 값은 로그에 찍지 않습니다. `docker inspect` 전체나 `docker compose config`도 로그에 넣지 않습니다. 둘 다 토큰이 나옵니다.
+
+데이터 볼륨 `lostark-schoolparty-bot_bot-data`는 예전에 수동으로 복구해서 Compose가 `already exists but was not created by Compose`라고 경고하던 그 볼륨입니다. 컴포즈 파일에서 이 볼륨을 `external`과 고정 이름으로 선언해 두었으므로, Compose는 빈 볼륨을 새로 만들지 않습니다. 볼륨이 없으면 배포가 실패하고 기존 컨테이너는 그대로입니다. 이미 있으면 `docker volume create`를 다시 하지 마세요.
+
+```bash
+docker volume inspect lostark-schoolparty-bot_bot-data
+```
+
+배포 명령은 프로젝트 이름을 `-p lostark-schoolparty-bot`으로 고정합니다. 그래서 컨테이너 `schoolparty-bot`과 위 볼륨을 재사용하고, 러너 체크아웃 디렉터리 이름으로 두 번째 스택을 만들지 않습니다.
+
+`gy`의 `~/lostark-schoolparty-bot` 클론은 자동 배포에 쓰이지 않습니다. 수동 롤백용으로만 남겨 두면 됩니다.
+
+### 롤백
+
+자동 배포가 켜진 뒤에는 그 클론에서 동시에 `docker compose up`을 돌리지 마세요. 같은 컨테이너를 서로 덮어씁니다.
+
+1. `master`에서 문제 커밋을 revert하고 push합니다. CI가 통과하면 같은 배포 잡이 이전 코드로 다시 올립니다. 요청 데이터 볼륨은 그대로입니다.
+2. 워크플로를 쓸 수 없으면 `gy` 클론에서 원하는 커밋을 체크아웃한 뒤, 클론에 원래 있던 gitignore된 `.env`로 수동 실행합니다. 그 파일이 없으면 아래처럼 이번 실행에만 복사하고 바로 지웁니다.
+
+```bash
+cd ~/lostark-schoolparty-bot
+git fetch origin
+git checkout <되돌릴_커밋>
+umask 077
+sudo install -m 600 -o "$USER" -g "$USER" /opt/ghrunner/deploy/.env .env
+docker compose -p lostark-schoolparty-bot up -d --build --remove-orphans
+rm -f .env
+```
+
+`docker compose down -v`는 쓰지 마세요. 이 볼륨은 `external`이라 Compose가 지우지는 않지만, 롤백 절차에 넣을 이유가 없습니다. `docker volume create`로 새 볼륨을 만들면 빈 데이터가 됩니다.
+
+### 보안
+
+- Runner는 이 저장소 전용입니다. 다른 저장소 워크플로는 `homeserver` 라벨을 쓸 수 없습니다.
+- 배포는 `master` push 이후, CI가 성공한 뒤에만 갑니다. pull request 이벤트는 self-hosted runner를 타지 않습니다.
+- 저장소는 private으로 유지하세요. pull request의 워크플로 파일은 그 PR 내용으로 실행되므로, 워크플로를 고칠 수 있는 사람은 러너에 명령을 보낼 수 있습니다. 쓰기 권한은 그 전제로 최소한만 두세요.
+- Actions 시크릿은 없습니다. 토큰은 `/opt/ghrunner/deploy/.env`에만 있습니다.
+- `ghrunner`는 sudo가 없지만 `docker` 그룹입니다. 도커 소켓은 사실상 root입니다.
+- 체크아웃은 `persist-credentials: false`입니다. 진행 중인 배포는 다음 push가 취소하지 않고, 끝난 뒤에 다음 배포가 이어집니다.
+
 ## 어디에 올릴까 — 2026년 8월 기준
 
 디스코드 봇은 게이트웨이 웹소켓을 계속 붙들고 있어야 해서, **놀면 잠드는(cold start) 호스팅은 못 씁니다.** 이게 무료 티어 대부분이 탈락하는 이유입니다.
@@ -65,8 +126,12 @@ cd lostark-schoolparty-bot
 cp .env.example .env
 nano .env          # DISCORD_TOKEN 채우고 Ctrl+O, Enter, Ctrl+X
 
-# 실행
-docker compose up -d --build
+# 데이터 볼륨은 external 이라 Compose가 만들지 않습니다.
+# 홈서버에 lostark-schoolparty-bot_bot-data 가 이미 있으면 이 create 는 하지 마세요.
+docker volume create lostark-schoolparty-bot_bot-data
+
+# 실행. -p 는 볼륨·컨테이너를 기존 스택 이름에 고정합니다.
+docker compose -p lostark-schoolparty-bot up -d --build
 ```
 
 깃허브를 안 쓴다면 로컬에서 통째로 복사해도 됩니다:
@@ -117,7 +182,7 @@ CPU를 억지로 태우는 `LookBusy` 같은 꼼수도 있지만, 전기와 자�
 
 ```bash
 # 코드 수정 후 반영 (예: raids.py에 신규 레이드 추가)
-git pull && docker compose up -d --build
+git pull && docker compose -p lostark-schoolparty-bot up -d --build
 
 # 재시작 / 정지
 docker compose restart
@@ -170,11 +235,13 @@ gcloud compute instances create schoolparty-bot \
 
 > ⚠️ **디스크 타입을 꼭 `pd-standard`(표준 영구 디스크)로 지정하세요.** 콘솔에서 인스턴스를 만들면 기본값이 무료 대상이 아닌 **Balanced 영구 디스크**로 잡혀있는 경우가 있어서, 모르고 그대로 만들면 매달 청구될 수 있습니다. 콘솔에서 만들 때는 Boot disk 설정에서 디스크 종류를 **Standard persistent disk**로 직접 바꿔주세요.
 
-VM이 만들어진 뒤 배포 과정(도커 설치 → 코드 올리기 → `.env` 채우기 → `docker compose up -d --build`)은 위 Oracle 4번 단계와 완전히 동일합니다.
+VM이 만들어진 뒤 배포 과정(도커 설치 → 코드 올리기 → `.env` 채우기 → 볼륨 생성 → `docker compose -p lostark-schoolparty-bot up -d --build`)은 위 Oracle 4번 단계와 같습니다.
 
 ## 보안 체크리스트
 
 - [ ] `.env`는 절대 깃허브에 커밋하지 않기 (`.gitignore`에 이미 넣어뒀습니다)
+- [ ] 홈서버 토큰 파일은 `/opt/ghrunner/deploy/.env`, 소유자 `ghrunner`, 모드 `600`
 - [ ] 토큰이 노출됐다면 즉시 디스코드 개발자 포털에서 **Reset Token**
 - [ ] SSH 키 파일 잘 보관하기
 - [ ] `sudo apt update && sudo apt upgrade` 가끔 실행
+- [ ] 저장소는 private, 홈서버 러너는 이 저장소만, `ghrunner`의 `docker` 그룹은 root와 같이 취급
