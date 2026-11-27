@@ -788,8 +788,8 @@ class RequestView(discord.ui.View):
         store.update(req)
 
         # 참가자 기록(누가 어떤 역할/직업으로 참가했는지)은 store(requests.json)에
-        # 그대로 남아있어서 나중에 랭킹 등에 활용할 수 있습니다. 게시물 자체는 채널을
-        # 깔끔하게 유지하기 위해 완료 즉시 삭제합니다 (포럼이면 스레드 전체를 삭제).
+        # 그대로 남습니다. 게시물 자체는 채널을 깔끔하게 유지하기 위해 완료 즉시
+        # 삭제합니다 (포럼이면 스레드 전체를 삭제).
         await interaction.response.defer()
         try:
             channel = interaction.channel
@@ -813,11 +813,11 @@ class RequestView(discord.ui.View):
             return
         if req.status == "완료":
             await interaction.response.send_message(
-                "이미 완료된 글은 순위에 남아 있어서 여기서 지우지 않아요.", ephemeral=True
+                "이미 완료된 글은 여기서 지우지 않아요.", ephemeral=True
             )
             return
 
-        # 기록에서 먼저 빼야, 글 삭제가 실패해도 순위에는 안 들어갑니다.
+        # 기록에서 먼저 빼야, 글 삭제가 실패해도 모집 목록에는 안 남습니다.
         store.remove(req.id)
         await interaction.response.defer()
         try:

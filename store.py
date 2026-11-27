@@ -114,13 +114,10 @@ class RequestStore:
         self._save()
 
     def remove(self, request_id: str) -> None:
-        """잘못 만든 글을 지울 때. 기록 자체를 없애서 순위에 남지 않습니다."""
+        """잘못 만든 글을 지울 때. 기록 자체를 없앱니다."""
         if request_id in self._requests:
             del self._requests[request_id]
             self._save()
-
-    def all_requests(self) -> list[PartyRequest]:
-        return list(self._requests.values())
 
     def open_requests(self) -> list[PartyRequest]:
         """상태가 '모집중'인 요청들만 반환합니다. (봇 재시작 시 영구 View 재등록용.
