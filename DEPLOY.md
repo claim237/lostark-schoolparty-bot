@@ -1,12 +1,12 @@
 # 무료로 24시간 돌리기
 
-운영 봇은 소유자의 Ubuntu 홈서버에서 돌아갑니다. `master`에 push되고 CI가 통과하면 GitHub Actions `deploy` 잡이 그 서버에서 다시 올립니다. 아래 Oracle / GCP 안내는 서버가 없을 때의 대안입니다.
+운영 봇은 소유자의 Ubuntu 홈서버에서 돌아갑니다. `master`에 push되고 `CI`가 성공하면 `Deploy` 워크플로가 그 서버에서 다시 올립니다. 아래 Oracle / GCP 안내는 서버가 없을 때의 대안입니다.
 
 ## 홈서버 자동 배포
 
 Runner는 이 저장소에만 등록되어 있습니다. 이름과 라벨은 `homeserver`, 프로세스는 systemd로 도는 `ghrunner`(nologin, sudo 없음, `docker` 그룹, 홈 `/opt/ghrunner`)입니다. 등록은 끝난 상태이니 다시 만들지 않습니다.
 
-`deploy` 잡은 `push`이고 ref가 `refs/heads/master`일 때만 실행됩니다. `pull_request`에서는 self-hosted runner를 스케줄하지 않습니다. `ci` 잡은 계속 GitHub 호스트 `ubuntu-latest`입니다. GitHub `environment: production`만 걸어 두었고, Actions 시크릿은 쓰지 않습니다. 배포 전에 승인을 걸고 싶으면 그 환경에 required reviewer를 추가하면 됩니다.
+`Deploy` 워크플로(`.github/workflows/deploy.yml`)는 `pull_request`로 시작하지 않습니다. 이 저장소 `master`에 push되고 `CI`가 성공하면 `workflow_run`으로 홈서버에서 그 커밋을 다시 올립니다. `ci` 잡은 계속 GitHub 호스트 `ubuntu-latest`입니다. GitHub `environment: production`만 걸어 두었고, Actions 시크릿은 쓰지 않습니다. 배포 전에 승인을 걸고 싶으면 그 환경에 required reviewer를 추가하면 됩니다. 가드는 러너의 `python3`로 이벤트 JSON을 읽습니다. `python3`가 없으면 배포를 거부하고 기존 컨테이너는 그대로입니다.
 
 ### 서버에서 한 번만
 
@@ -37,7 +37,7 @@ docker volume inspect lostark-schoolparty-bot_bot-data
 
 자동 배포가 켜진 뒤에는 그 클론에서 동시에 `docker compose up`을 돌리지 마세요. 같은 컨테이너를 서로 덮어씁니다.
 
-1. `master`에서 문제 커밋을 revert하고 push합니다. CI가 통과하면 같은 배포 잡이 이전 코드로 다시 올립니다. 요청 데이터 볼륨은 그대로입니다.
+1. `master`에서 문제 커밋을 revert하고 push합니다. `CI`가 성공하면 `Deploy` 워크플로가 이전 코드로 다시 올립니다. 요청 데이터 볼륨은 그대로입니다.
 2. 워크플로를 쓸 수 없으면 `gy` 클론에서 원하는 커밋을 체크아웃한 뒤, 클론에 원래 있던 gitignore된 `.env`로 수동 실행합니다. 그 파일이 없으면 아래처럼 이번 실행에만 복사하고 바로 지웁니다.
 
 ```bash
@@ -55,8 +55,11 @@ rm -f .env
 ### 보안
 
 - Runner는 이 저장소 전용입니다. 다른 저장소 워크플로는 `homeserver` 라벨을 쓸 수 없습니다.
-- 배포는 `master` push 이후, CI가 성공한 뒤에만 갑니다. pull request 이벤트는 self-hosted runner를 타지 않습니다.
-- 저장소는 private으로 유지하세요. pull request의 워크플로 파일은 그 PR 내용으로 실행되므로, 워크플로를 고칠 수 있는 사람은 러너에 명령을 보낼 수 있습니다. 쓰기 권한은 그 전제로 최소한만 두세요.
+- `.github/workflows/ci.yml`의 `CI`는 `pull_request`와 `master` push에서 `ubuntu-latest`로만 돕니다. 권한은 `contents: read`이고 Actions 시크릿은 쓰지 않습니다.
+- `.github/workflows/deploy.yml`의 `Deploy`는 `pull_request` 트리거가 없습니다. 이 저장소 `master` push의 `CI`가 성공하면 `workflow_run`으로 그 커밋을 배포합니다.
+- 포크 브랜치 이름이 `master`여도 배포하지 않습니다. 트리거 이벤트가 `push`이고, `head_repository`가 이 저장소이며, 결론이 `success`이고, 워크플로 이름이 `CI`일 때만 잡이 스케줄됩니다. 셸이 같은 조건을 이벤트 JSON으로 다시 확인하고, 어긋나면 체크아웃 전에 거부합니다.
+- 공개 저장소에서 포크 `pull_request`는 그 PR의 워크플로 파일로 잡이 스케줄됩니다. PR YAML에 `runs-on: [self-hosted, homeserver]`가 있으면 GitHub는 그 잡을 홈서버 러너에 올릴 수 있습니다. 그 YAML은 `deploy.yml`의 `if`를 실행하지 않습니다.
+- 저장소를 public으로 열기 전에 홈서버 러너를 이 저장소에서 등록 해제하거나, 배포를 private 저장소의 러너로 옮기세요. Outside collaborator 승인은 실행 전에 사람을 거칩니다. 승인된 워크플로는 러너에서 그대로 실행됩니다.
 - Actions 시크릿은 없습니다. 토큰은 `/opt/ghrunner/deploy/.env`에만 있습니다.
 - `ghrunner`는 sudo가 없지만 `docker` 그룹입니다. 도커 소켓은 사실상 root입니다.
 - 체크아웃은 `persist-credentials: false`입니다. 진행 중인 배포는 다음 push가 취소하지 않고, 끝난 뒤에 다음 배포가 이어집니다.
@@ -244,4 +247,5 @@ VM이 만들어진 뒤 배포 과정(도커 설치 → 코드 올리기 → `.en
 - [ ] 토큰이 노출됐다면 즉시 디스코드 개발자 포털에서 **Reset Token**
 - [ ] SSH 키 파일 잘 보관하기
 - [ ] `sudo apt update && sudo apt upgrade` 가끔 실행
-- [ ] 저장소는 private, 홈서버 러너는 이 저장소만, `ghrunner`의 `docker` 그룹은 root와 같이 취급
+- [ ] 홈서버 러너는 이 저장소만, `ghrunner`의 `docker` 그룹은 root와 같이 취급
+- [ ] 저장소를 public으로 바꾸기 전에 홈서버 러너가 포크 `pull_request`의 `runs-on`을 받지 않게 등록을 옮긴다
