@@ -190,11 +190,13 @@ def almost_done_embed(req: PartyRequest, jump_url: str, similar_count: int = 0) 
 
 STATUS_COLOR = {
     "모집중": discord.Color.orange(),
+    "모집마감": discord.Color.dark_grey(),
     "완료": discord.Color.green(),
 }
 
 STATUS_EMOJI = {
     "모집중": "🙋",
+    "모집마감": "🔒",
     "완료": "🏁",
 }
 
@@ -269,9 +271,11 @@ def request_embed(req: PartyRequest) -> discord.Embed:
         f"🙋 전체 인원 {current_size}/{max_size}명",
         f"⚔️ 딜러 {dealer_count}/{dealer_cap}명 · 🛡️ 서포터 {support_count}/{support_cap}명 · 상태: {req.status}",
     ]
+    if req.status == "모집마감":
+        lines.append("🔒 모집이 마감되어 새 참가는 받지 않아요.")
 
     if req.status != "완료":
-        # 완료되면 더 이상 일정 조율이 필요 없으니, 모집중일 때만 후보 목록을 보여줍니다.
+        # 완료되면 더 이상 일정 조율이 필요 없으니, 모집중·모집마감일 때만 후보 목록을 보여줍니다.
         lines += ["", "📅 희망 일정 (후보)"]
         lines += [f"• {s}" for s in req.candidate_slots] or [MISSELECTED]
 
