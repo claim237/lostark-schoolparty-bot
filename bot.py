@@ -20,6 +20,7 @@ from tts import (
     play_ffmpeg,
     sanitize_tts_text,
     should_skip_tts_source,
+    tts_channel_lock_message,
     tts_prefs,
     voice_label,
 )
@@ -288,6 +289,10 @@ async def test_promotion_error(interaction: discord.Interaction, error: app_comm
     ]
 )
 async def choose_voice(interaction: discord.Interaction, 목소리: app_commands.Choice[str]) -> None:
+    lock_message = tts_channel_lock_message(interaction.channel_id, config.TTS_CHANNEL_ID)
+    if lock_message:
+        await interaction.response.send_message(lock_message, ephemeral=True)
+        return
     saved = tts_prefs.set(interaction.user.id, 목소리.value)
     await interaction.response.send_message(
         f"목소리를 {voice_label(saved)} 로 저장했어요.",
@@ -299,6 +304,10 @@ async def choose_voice(interaction: discord.Interaction, 목소리: app_commands
 async def tts_join(interaction: discord.Interaction) -> None:
     if interaction.guild is None or interaction.channel_id is None:
         await interaction.response.send_message("서버 안에서만 쓸 수 있어요.", ephemeral=True)
+        return
+    lock_message = tts_channel_lock_message(interaction.channel_id, config.TTS_CHANNEL_ID)
+    if lock_message:
+        await interaction.response.send_message(lock_message, ephemeral=True)
         return
     member = interaction.user
     voice_channel = member.voice.channel if isinstance(member, discord.Member) and member.voice else None
@@ -328,19 +337,21 @@ async def tts_join(interaction: discord.Interaction) -> None:
         return
 
     tts_manager.bind(interaction.guild.id, interaction.channel_id, voice_channel.id)
-    extra = ""
     if config.TTS_CHANNEL_ID:
-        extra = f" 추가로 <#{config.TTS_CHANNEL_ID}> 채널도 읽어요."
-    await interaction.followup.send(
-        f"{voice_channel.mention} 에 들어갔어요. 이 채널과 음성 채널 채팅을 읽을게요.{extra}",
-        ephemeral=True,
-    )
+        spoken = f"{voice_channel.mention} 에 들어갔어요. <#{config.TTS_CHANNEL_ID}> 채널 채팅만 읽을게요."
+    else:
+        spoken = f"{voice_channel.mention} 에 들어갔어요. 이 채널과 음성 채널 채팅을 읽을게요."
+    await interaction.followup.send(spoken, ephemeral=True)
 
 
 @bot.tree.command(name="퇴장", description="음성 채널에서 나가고 TTS 읽기를 멈춥니다.")
 async def tts_leave(interaction: discord.Interaction) -> None:
     if interaction.guild is None:
         await interaction.response.send_message("서버 안에서만 쓸 수 있어요.", ephemeral=True)
+        return
+    lock_message = tts_channel_lock_message(interaction.channel_id, config.TTS_CHANNEL_ID)
+    if lock_message:
+        await interaction.response.send_message(lock_message, ephemeral=True)
         return
     await tts_manager.stop(interaction.guild.id)
     voice_client = interaction.guild.voice_client

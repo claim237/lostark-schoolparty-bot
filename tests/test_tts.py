@@ -20,6 +20,7 @@ from tts import (
     sanitize_tts_text,
     should_skip_tts_source,
     synthesize_to_file,
+    tts_channel_lock_message,
     voice_label,
 )
 
@@ -191,19 +192,37 @@ class SynthesizeFallbackTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ChannelBindingTests(unittest.TestCase):
-    def test_readable_ids_include_join_voice_and_extra(self) -> None:
+    def test_readable_ids_fall_back_when_dedicated_channel_cleared(self) -> None:
         self.assertEqual(readable_channel_ids(10, 20, 0), {10, 20})
-        self.assertEqual(readable_channel_ids(10, 20, 30), {10, 20, 30})
 
-    def test_manager_filters_unbound_and_other_channels(self) -> None:
+    def test_readable_ids_lock_to_dedicated_channel(self) -> None:
+        self.assertEqual(readable_channel_ids(10, 20, 30), {30})
+
+    def test_manager_reads_only_dedicated_channel_when_locked(self) -> None:
         manager = TtsManager(extra_channel_id=30, play_fn=AsyncMock())
+        self.assertFalse(manager.is_readable_channel(1, 30))
+        manager.bind(1, text_channel_id=10, voice_channel_id=20)
+        self.assertTrue(manager.is_readable_channel(1, 30))
         self.assertFalse(manager.is_readable_channel(1, 10))
+        self.assertFalse(manager.is_readable_channel(1, 20))
+        self.assertFalse(manager.is_readable_channel(1, 99))
+        self.assertFalse(manager.is_readable_channel(2, 30))
+
+    def test_manager_reads_join_and_voice_chat_when_unlocked(self) -> None:
+        manager = TtsManager(extra_channel_id=0, play_fn=AsyncMock())
         manager.bind(1, text_channel_id=10, voice_channel_id=20)
         self.assertTrue(manager.is_readable_channel(1, 10))
         self.assertTrue(manager.is_readable_channel(1, 20))
-        self.assertTrue(manager.is_readable_channel(1, 30))
-        self.assertFalse(manager.is_readable_channel(1, 99))
-        self.assertFalse(manager.is_readable_channel(2, 10))
+        self.assertFalse(manager.is_readable_channel(1, 30))
+
+    def test_commands_locked_to_dedicated_channel(self) -> None:
+        locked = 1584474905255346227
+        self.assertEqual(
+            tts_channel_lock_message(1, locked),
+            "TTS 기능은 <#1584474905255346227> 채널에서만 사용할 수 있어요.",
+        )
+        self.assertIsNone(tts_channel_lock_message(locked, locked))
+        self.assertIsNone(tts_channel_lock_message(1, 0))
 
 
 class QueueCleanupTests(unittest.IsolatedAsyncioTestCase):
