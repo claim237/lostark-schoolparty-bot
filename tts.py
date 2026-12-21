@@ -235,10 +235,17 @@ def readable_channel_ids(
     voice_channel_id: int,
     extra_channel_id: int = 0,
 ) -> set[int]:
-    ids = {text_channel_id, voice_channel_id}
+    # TTS_CHANNEL_ID가 있으면 그 채널만 읽습니다. 없으면 /입장 채널과 음성 채널 채팅을 읽습니다.
     if extra_channel_id:
-        ids.add(extra_channel_id)
-    return ids
+        return {extra_channel_id}
+    return {text_channel_id, voice_channel_id}
+
+
+def tts_channel_lock_message(command_channel_id: int | None, tts_channel_id: int) -> str | None:
+    """전용 채널이 정해져 있고 다른 채널에서 명령을 쓰면 안내 문구를 반환합니다."""
+    if tts_channel_id and command_channel_id != tts_channel_id:
+        return f"TTS 기능은 <#{tts_channel_id}> 채널에서만 사용할 수 있어요."
+    return None
 
 
 @dataclass
