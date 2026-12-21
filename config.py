@@ -55,3 +55,10 @@ MEMBER_ROLE_NAME: str = os.environ.get("MEMBER_ROLE_NAME", "길드원")
 # 신입→길드원 승급 알림을 올릴 채널. 비우면 알림을 올리지 않습니다.
 _promotion_channel_id = os.environ.get("PROMOTION_CHANNEL_ID", "1495563204024336534").strip()
 PROMOTION_CHANNEL_ID: int | None = int(_promotion_channel_id) if _promotion_channel_id else None
+
+# TTS가 항상 읽을 추가 텍스트 채널. 비우거나 0이면 /입장 채널과 음성 채널 채팅만 읽습니다.
+_tts_channel_id = os.environ.get("TTS_CHANNEL_ID", "").strip()
+TTS_CHANNEL_ID: int = int(_tts_channel_id) if _tts_channel_id else 0
+
+# 한 메시지를 TTS로 읽을 최대 글자 수. 넘치면 뒤를 자릅니다.
+TTS_MAX_CHARS: int = int(os.environ.get("TTS_MAX_CHARS", "150"))

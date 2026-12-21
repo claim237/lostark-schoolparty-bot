@@ -14,6 +14,15 @@ import config
 import embeds
 import promotion
 from store import store
+from tts import (
+    VOICES,
+    TtsManager,
+    play_ffmpeg,
+    sanitize_tts_text,
+    should_skip_tts_source,
+    tts_prefs,
+    voice_label,
+)
 from user_characters import user_characters
 from views import PanelView, RequestView, ensure_raid_tags, refresh_request_message
 
@@ -22,11 +31,31 @@ log = logging.getLogger("schoolparty-bot")
 
 # 신입 길드원 자동 전환 때문에 멤버 목록(Server Members Intent)이 필요합니다.
 # 개발자 포털 Bot 탭에서 Server Members Intent를 켜두지 않으면 봇이 시작되지 않아요.
-# 메시지 내용 intent는 여전히 필요 없습니다.
+# TTS 자동 읽기 때문에 Message Content Intent도 필요합니다.
+# 개발자 포털 Bot 탭에서 Message Content Intent를 켜두지 않으면 채팅 내용을 읽을 수 없어요.
 intents = discord.Intents.default()
 intents.members = True
+intents.message_content = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
+
+
+async def _play_guild_audio(guild_id: int, path: str) -> None:
+    guild = bot.get_guild(guild_id)
+    voice_client = guild.voice_client if guild is not None else None
+    if voice_client is None or not voice_client.is_connected():
+        return
+    await play_ffmpeg(voice_client, path)
+
+
+async def _stop_guild_audio(guild_id: int) -> None:
+    guild = bot.get_guild(guild_id)
+    voice_client = guild.voice_client if guild is not None else None
+    if voice_client is not None and voice_client.is_playing():
+        voice_client.stop()
+
+
+tts_manager = TtsManager(play_fn=_play_guild_audio, stop_play_fn=_stop_guild_audio)
 
 
 @bot.event
@@ -58,6 +87,57 @@ async def on_ready() -> None:
         newbie_promotion.start()
 
     log.info("%s (id: %s) 로 로그인했습니다.", bot.user, bot.user.id if bot.user else "?")
+
+
+@bot.event
+async def on_message(message: discord.Message) -> None:
+    await _maybe_enqueue_tts(message)
+    await bot.process_commands(message)
+
+
+@bot.event
+async def on_voice_state_update(
+    member: discord.Member,
+    before: discord.VoiceState,
+    after: discord.VoiceState,
+) -> None:
+    guild = member.guild
+    voice_client = guild.voice_client
+    if bot.user is not None and member.id == bot.user.id:
+        if after.channel is None:
+            await tts_manager.stop(guild.id)
+        elif tts_manager.is_bound(guild.id):
+            tts_manager.update_voice_channel(guild.id, after.channel.id)
+        return
+    if voice_client is None or voice_client.channel is None:
+        return
+    humans = [m for m in voice_client.channel.members if not m.bot]
+    if humans:
+        return
+    await tts_manager.stop(guild.id)
+    if voice_client.is_connected():
+        await voice_client.disconnect(force=True)
+
+
+async def _maybe_enqueue_tts(message: discord.Message) -> None:
+    if message.guild is None:
+        return
+    if should_skip_tts_source(
+        is_dm=False,
+        author_is_bot=bool(message.author.bot),
+        is_webhook=message.webhook_id is not None,
+        content=message.content or "",
+    ):
+        return
+    voice_client = message.guild.voice_client
+    if voice_client is None or not voice_client.is_connected():
+        return
+    if not tts_manager.is_readable_channel(message.guild.id, message.channel.id):
+        return
+    text = sanitize_tts_text(message.clean_content or "")
+    if not text:
+        return
+    await tts_manager.enqueue(message.guild.id, text, message.author.id)
 
 
 @tasks.loop(hours=1)
@@ -198,6 +278,77 @@ async def test_promotion(
 @test_promotion.error
 async def test_promotion_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
     await _post_panel_error(interaction, error)
+
+
+@bot.tree.command(name="목소리", description="TTS로 읽을 때 쓸 내 목소리를 고릅니다.")
+@app_commands.describe(목소리="채팅을 읽을 목소리")
+@app_commands.choices(
+    목소리=[
+        app_commands.Choice(name=voice.label, value=voice.id) for voice in VOICES.values()
+    ]
+)
+async def choose_voice(interaction: discord.Interaction, 목소리: app_commands.Choice[str]) -> None:
+    saved = tts_prefs.set(interaction.user.id, 목소리.value)
+    await interaction.response.send_message(
+        f"목소리를 {voice_label(saved)} 로 저장했어요.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="입장", description="내가 있는 음성 채널에 들어가 채팅을 읽습니다.")
+async def tts_join(interaction: discord.Interaction) -> None:
+    if interaction.guild is None or interaction.channel_id is None:
+        await interaction.response.send_message("서버 안에서만 쓸 수 있어요.", ephemeral=True)
+        return
+    member = interaction.user
+    voice_channel = member.voice.channel if isinstance(member, discord.Member) and member.voice else None
+    if voice_channel is None:
+        await interaction.response.send_message(
+            "먼저 음성 채널에 들어가 주세요. 들어간 다음 /입장 을 다시 실행하면 됩니다.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    try:
+        current = interaction.guild.voice_client
+        if current is None:
+            await voice_channel.connect()
+        elif current.channel != voice_channel:
+            await current.move_to(voice_channel)
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "음성 채널에 들어갈 권한이 없어요. 봇에게 연결·말하기 권한을 주세요.",
+            ephemeral=True,
+        )
+        return
+    except discord.ClientException:
+        log.exception("음성 채널 입장에 실패했습니다.")
+        await interaction.followup.send("음성 채널에 들어가지 못했어요. 잠시 뒤 다시 시도해주세요.", ephemeral=True)
+        return
+
+    tts_manager.bind(interaction.guild.id, interaction.channel_id, voice_channel.id)
+    extra = ""
+    if config.TTS_CHANNEL_ID:
+        extra = f" 추가로 <#{config.TTS_CHANNEL_ID}> 채널도 읽어요."
+    await interaction.followup.send(
+        f"{voice_channel.mention} 에 들어갔어요. 이 채널과 음성 채널 채팅을 읽을게요.{extra}",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="퇴장", description="음성 채널에서 나가고 TTS 읽기를 멈춥니다.")
+async def tts_leave(interaction: discord.Interaction) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("서버 안에서만 쓸 수 있어요.", ephemeral=True)
+        return
+    await tts_manager.stop(interaction.guild.id)
+    voice_client = interaction.guild.voice_client
+    if voice_client is not None:
+        await voice_client.disconnect(force=True)
+        await interaction.response.send_message("음성 채널에서 나왔어요. 읽기 대기열도 비웠어요.", ephemeral=True)
+        return
+    await interaction.response.send_message("지금은 음성 채널에 들어가 있지 않아요.", ephemeral=True)
 
 
 def main() -> None:

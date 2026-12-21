@@ -1,6 +1,9 @@
 .env
 requests.json
 requests.json.tmp
+tts_prefs.json
+tts_prefs.json.tmp
+*.mp3
 __pycache__/
 *.pyc
 .git/

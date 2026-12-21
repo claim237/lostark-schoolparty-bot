@@ -7,6 +7,9 @@ requests.json.tmp
 ranking_state.json
 user_characters.json
 user_characters.json.tmp
+tts_prefs.json
+tts_prefs.json.tmp
+*.mp3
 
 __pycache__/
 *.pyc

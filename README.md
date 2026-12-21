@@ -28,6 +28,7 @@
 | `views.py` | 버튼 / 셀렉트 / 모달 등 모든 UI 로직 |
 | `embeds.py` | embed 메시지 모양 |
 | `store.py` | 요청 데이터 저장 (`requests.json`으로 백업) |
+| `tts.py` | 음성 채널 TTS, 목소리 선택, 채팅 자동 읽기 |
 | `config.py` | `.env` 설정 로딩 |
 
 > 🚀 **24시간 무료 서버에 올리는 방법은 [DEPLOY.md](DEPLOY.md)를 보세요.**
@@ -45,10 +46,11 @@ python bot.py
 1. https://discord.com/developers/applications 에서 애플리케이션 생성
 2. **Bot** 탭에서 토큰 발급 → `.env`의 `DISCORD_TOKEN`에 붙여넣기
 3. **OAuth2 → URL Generator**에서 스코프 `bot`, `applications.commands` 선택
-4. 봇 권한: `Send Messages`, `Embed Links`, `Read Message History`
+4. 봇 권한: `Send Messages`, `Embed Links`, `Read Message History`, `Connect`, `Speak`
 5. 생성된 URL로 봇을 서버에 초대
+6. **Bot** 탭에서 **Server Members Intent**와 **Message Content Intent**를 켭니다. TTS가 채팅 내용을 읽으려면 Message Content Intent가 필요합니다.
 
-> Privileged Intents(멤버/메시지 내용)는 **필요 없습니다.** 버튼·셀렉트·모달만 사용합니다.
+> 멤버 목록은 신입 전환에, 메시지 내용은 TTS 자동 읽기에 씁니다.
 
 ### 서버 설정
 
@@ -57,6 +59,22 @@ python bot.py
 - `VERIFIED_ROLE_NAME` (기본 `인증완료`) — 이 역할이 있어야 요청·참가 가능
 
 준비가 끝나면 패널을 올릴 채널에서 `/레이드패널`을 실행하세요. (서버 관리 권한 필요)
+
+## TTS 음성 읽기
+
+음성 채널에 들어간 뒤 텍스트 채널에서 `/입장`을 실행하면, 그 채널과 음성 채널 채팅을 읽습니다.
+
+| 명령어 | 설명 |
+|---|---|
+| `/입장` | 내가 있는 음성 채널로 들어가 채팅 읽기를 시작합니다. 음성 채널에 없으면 안내만 합니다. |
+| `/퇴장` | 읽기 대기열을 비우고 음성 채널에서 나갑니다. |
+| `/목소리` | 내 TTS 목소리를 고릅니다. `구글 (기본)`, `선희 (여성)`, `인준 (남성)`, `현수 (남성)` 중 하나입니다. |
+
+- 고르지 않은 사람은 구글 목소리(`gTTS`)로 읽습니다.
+- `TTS_CHANNEL_ID`를 넣으면 봇이 음성 채널에 있는 동안 그 채널 채팅도 항상 읽습니다.
+- 음성 채널에 봇만 남으면 대기열을 비우고 자동으로 나갑니다.
+- 사람 목소리는 `edge-tts`, 기본 목소리는 `gTTS`를 씁니다. 한쪽이 실패하면 다른 쪽으로 한 번 대체합니다.
+- 목소리 설정은 `DATA_FILE`과 같은 폴더의 `tts_prefs.json`에 저장됩니다. 도커에서는 `/data/tts_prefs.json`입니다.
 
 ## 레이드 / 난이도 수정하기
 
