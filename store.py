@@ -15,6 +15,29 @@ DATA_FILE = os.environ.get(
     "DATA_FILE", os.path.join(os.path.dirname(__file__), "requests.json")
 )
 
+STATUS_OPEN = "모집중"
+STATUS_CLOSED = "모집마감"
+STATUS_DONE = "완료"
+# 버튼이 남아 있어야 하는 상태. 완료 글은 게시물을 지우므로 재등록 대상이 아닙니다.
+ACTIVE_STATUSES = frozenset({STATUS_OPEN, STATUS_CLOSED})
+
+
+def is_active_status(status: str) -> bool:
+    return status in ACTIVE_STATUSES
+
+
+def accepts_joins(status: str) -> bool:
+    return status == STATUS_OPEN
+
+
+def toggle_recruit_status(status: str) -> str | None:
+    """모집중 ↔ 모집마감. 완료처럼 토글할 수 없는 상태면 None."""
+    if status == STATUS_OPEN:
+        return STATUS_CLOSED
+    if status == STATUS_CLOSED:
+        return STATUS_OPEN
+    return None
+
 
 @dataclass
 class PartyRequest:
@@ -26,7 +49,7 @@ class PartyRequest:
     # 후보 일정: "YYYY-MM-DD HH:MM" 형식 문자열의 리스트 (최대 5개, 요청 시점 이후만 허용)
     candidate_slots: list[str]
     note: str = ""
-    status: str = "모집중"  # 모집중 / 완료
+    status: str = STATUS_OPEN  # 모집중 / 모집마감 / 완료
     skill_level: str = ""  # 숙련도: "숙련" / "반숙" / "트라이" (기존 데이터엔 없어서 기본값은 빈 문자열)
     # 어느 패널(예: "레이드" / "학원팟")에서 만들어진 요청인지. embed·버튼 문구에
     # "{category} 요청", "{category} 완료" 처럼 쓰입니다. 기존 데이터엔 없던 필드라
@@ -124,21 +147,22 @@ class RequestStore:
             self._save()
 
     def open_requests(self) -> list[PartyRequest]:
-        """상태가 '모집중'인 요청들만 반환합니다. (봇 재시작 시 영구 View 재등록용.
-        참가/참가취소/레이드 완료 버튼이 계속 동작하려면 재등록이 필요합니다.)"""
-        return [r for r in self._requests.values() if r.status == "모집중"]
+        """모집중·모집마감 요청을 반환합니다. (봇 재시작 시 영구 View 재등록용.
+        참가/참가취소/수정/마감/완료 버튼이 계속 동작하려면 재등록이 필요합니다.)"""
+        return [r for r in self._requests.values() if is_active_status(r.status)]
 
     def find_similar_open(
         self, raid: str, difficulty: str, guild_id: Optional[int], category: str = "레이드"
     ) -> list[PartyRequest]:
         """같은 카테고리(레이드/학원팟)·레이드+난이도로 아직 모집중인 요청들을 찾습니다.
-        (참가 버튼 안내용. 카테고리가 다르면 겉보기엔 같은 레이드명이라도 별개로 취급합니다.)"""
+        (참가 버튼 안내용. 모집마감 글은 새 참가를 받지 않으므로 넣지 않습니다.
+        카테고리가 다르면 겉보기엔 같은 레이드명이라도 별개로 취급합니다.)"""
         return [
             r
             for r in self._requests.values()
             if r.raid == raid
             and r.difficulty == difficulty
-            and r.status == "모집중"
+            and r.status == STATUS_OPEN
             and r.category == category
             and (guild_id is None or r.guild_id == guild_id)
         ]

@@ -37,8 +37,8 @@ async def on_ready() -> None:
     bot.add_view(PanelView(category="레이드"))
     bot.add_view(PanelView(category="학원팟"))
     for req in store.open_requests():
-        bot.add_view(RequestView(req.id, category=req.category))
-        # 이미 올라가 있는 모집글에도 새로 넣은 삭제 버튼이 보이도록 메시지를 갱신합니다.
+        bot.add_view(RequestView(req.id, category=req.category, status=req.status))
+        # 이미 올라가 있는 모집글에도 수정/마감 버튼과 모집마감 상태가 보이도록 메시지를 갱신합니다.
         await refresh_request_message(bot, req)
 
     # REQUEST_CHANNEL_ID가 포럼 채널이면, 레이드 이름으로 된 태그가 다 있는지 미리 확인해서

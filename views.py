@@ -8,8 +8,9 @@
 
 from __future__ import annotations
 
+import re
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import discord
 
@@ -37,7 +38,16 @@ from raids import (
     role_caps_of,
     tag_name_of,
 )
-from store import PartyRequest, store
+from store import (
+    STATUS_CLOSED,
+    STATUS_DONE,
+    STATUS_OPEN,
+    PartyRequest,
+    accepts_joins,
+    is_active_status,
+    store,
+    toggle_recruit_status,
+)
 from user_characters import user_characters
 
 WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"]
@@ -64,6 +74,210 @@ def new_request_id() -> str:
 def format_date_label(iso_date: str) -> str:
     d = datetime.fromisoformat(iso_date).date()
     return f"{d.month}월 {d.day}일 ({WEEKDAYS[d.weekday()]})"
+
+
+HHMM_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+DATE_LABEL_RE = re.compile(
+    r"^(?:(\d{4})-(\d{1,2})-(\d{1,2})|(\d{1,2})월\s*(\d{1,2})일(?:\s*\([^)]+\))?|(\d{1,2})[./](\d{1,2}))$"
+)
+
+
+def split_candidate_slot(slot: str) -> tuple[str, str]:
+    if ": " in slot:
+        date_part, time_part = slot.split(": ", 1)
+        return date_part.strip(), time_part.strip()
+    return slot.strip(), ""
+
+
+def parse_hhmm(text: str) -> tuple[int, int] | None:
+    match = HHMM_RE.match(text.strip())
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def format_hhmm(hour: int, minute: int) -> str:
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _normalize_edit_block(text: str) -> str:
+    return "\n".join(line.strip() for line in text.splitlines() if line.strip())
+
+
+def edit_prefill_fields(req: PartyRequest) -> tuple[str, str, str]:
+    dates: list[str] = []
+    times: list[str] = []
+    for slot in req.candidate_slots:
+        date_part, time_part = split_candidate_slot(slot)
+        dates.append(date_part)
+        times.append(time_part)
+    dates_text = "\n".join(dates)
+    if times and all(item == times[0] for item in times):
+        times_text = times[0]
+    else:
+        times_text = "\n".join(times)
+    return dates_text, times_text, req.note
+
+
+def _split_edit_dates(text: str) -> list[str]:
+    parts: list[str] = []
+    for line in text.replace(",", "\n").splitlines():
+        token = line.strip()
+        if token:
+            parts.append(token)
+    return parts
+
+
+def _split_edit_times(text: str) -> list[str]:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines:
+        return lines
+    stripped = text.strip()
+    return [stripped] if stripped else []
+
+
+def _upcoming_dates(now: datetime) -> list[date]:
+    start = now.astimezone(config.KST).date()
+    return [start + timedelta(days=i) for i in range(config.DATE_RANGE_DAYS)]
+
+
+def _resolve_edit_date(token: str, now: datetime) -> date | None:
+    raw = token.strip()
+    upcoming = _upcoming_dates(now)
+    by_label = {format_date_label(d.isoformat()): d for d in upcoming}
+    if raw in by_label:
+        return by_label[raw]
+    match = DATE_LABEL_RE.match(raw)
+    if match is None:
+        return None
+    if match.group(1):
+        year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        try:
+            parsed = date(year, month, day)
+        except ValueError:
+            return None
+        return parsed if parsed in upcoming else None
+    if match.group(4):
+        month, day = int(match.group(4)), int(match.group(5))
+    else:
+        month, day = int(match.group(6)), int(match.group(7))
+    for candidate in upcoming:
+        if candidate.month == month and candidate.day == day:
+            return candidate
+    return None
+
+
+def _expand_times(times: list[str], count: int) -> list[str] | str:
+    if not times:
+        return "시간을 입력해주세요."
+    if len(times) == 1:
+        return times * count
+    if len(times) == count:
+        return times
+    return "시간 줄 수는 날짜 수와 같거나, 모든 날짜에 쓸 시간 하나여야 해요."
+
+
+def _normalize_time_text(time_text: str, *, require_hhmm: bool) -> str | None:
+    parsed = parse_hhmm(time_text)
+    if parsed is not None:
+        return format_hhmm(*parsed)
+    if require_hhmm:
+        return None
+    stripped = time_text.strip()
+    return stripped or None
+
+
+def apply_request_edit(
+    req: PartyRequest,
+    dates_text: str,
+    time_text: str,
+    note: str,
+    now: datetime | None = None,
+) -> tuple[list[str], str] | str:
+    """수정 모달 입력을 candidate_slots와 note로 바꿉니다. 실패하면 한국어 오류 문자열을 반환합니다."""
+    now = now or datetime.now(config.KST)
+    prefill_dates, prefill_times, _ = edit_prefill_fields(req)
+    dates_unchanged = _normalize_edit_block(dates_text) == _normalize_edit_block(prefill_dates)
+    times_unchanged = _normalize_edit_block(time_text) == _normalize_edit_block(prefill_times)
+    cleaned_note = note.strip()
+
+    if dates_unchanged and times_unchanged:
+        return list(req.candidate_slots), cleaned_note
+
+    if dates_unchanged:
+        date_labels = [split_candidate_slot(slot)[0] for slot in req.candidate_slots]
+        resolved_dates: list[date | None] = [
+            _resolve_edit_date(label, now) for label in date_labels
+        ]
+    else:
+        tokens = _split_edit_dates(dates_text)
+        if not tokens:
+            return "날짜를 하나 이상 입력해주세요."
+        if len(tokens) > config.MAX_DATE_SELECTIONS:
+            return f"날짜는 최대 {config.MAX_DATE_SELECTIONS}개까지 넣을 수 있어요."
+        resolved_dates = []
+        date_labels = []
+        seen: set[str] = set()
+        for token in tokens:
+            parsed = _resolve_edit_date(token, now)
+            if parsed is None:
+                return (
+                    "날짜는 오늘부터 "
+                    f"{config.DATE_RANGE_DAYS}일 안의 날짜로 적어주세요. "
+                    "예: 12월 21일 (월) 또는 2026-12-21"
+                )
+            iso = parsed.isoformat()
+            if iso in seen:
+                return "같은 날짜를 두 번 넣을 수 없어요."
+            seen.add(iso)
+            resolved_dates.append(parsed)
+            date_labels.append(format_date_label(iso))
+
+    expanded = _expand_times(_split_edit_times(time_text), len(date_labels))
+    if isinstance(expanded, str):
+        return expanded
+
+    require_hhmm = not times_unchanged
+    slots: list[str] = []
+    for label, raw_time, resolved in zip(date_labels, expanded, resolved_dates):
+        normalized = _normalize_time_text(raw_time, require_hhmm=require_hhmm)
+        if normalized is None:
+            return "시간은 HH:MM 형식으로 입력해주세요. 예: 21:00"
+        hhmm = parse_hhmm(normalized)
+        if hhmm is not None and resolved is not None:
+            slot_dt = datetime(
+                resolved.year, resolved.month, resolved.day, hhmm[0], hhmm[1], tzinfo=config.KST
+            )
+            if slot_dt <= now.astimezone(config.KST):
+                return "이미 지난 날짜/시간은 넣을 수 없어요. 지금(KST) 이후로 적어주세요."
+        slots.append(f"{label}: {normalized}")
+    if not slots:
+        return "희망 일정을 하나 이상 남겨주세요."
+    return slots, cleaned_note
+
+
+def request_thread_title(request: PartyRequest) -> str:
+    title = f"[{request.difficulty}]"
+    if request.skill_level:
+        title += f" {request.skill_level}"
+    title += f" {request.raid}"
+    if request.candidate_slots:
+        title += f" · {request.candidate_slots[0]}"
+    return title[:100]
+
+
+def request_view_for(req: PartyRequest) -> RequestView:
+    return RequestView(req.id, category=req.category, status=req.status)
+
+
+def join_block_message(req: PartyRequest | None) -> str | None:
+    if req is None:
+        return "요청 정보를 찾을 수 없어요."
+    if req.status == STATUS_DONE:
+        return f"이미 완료된 {req.category}{josa(req.category, '이라', '라')} 참가할 수 없어요."
+    if not accepts_joins(req.status):
+        return "모집이 마감되어 참가할 수 없어요."
+    return None
 
 
 def upcoming_date_options() -> list[tuple[str, str]]:
@@ -215,12 +429,11 @@ async def _send_character_select(
     join_difficulty: str | None = None
     if mode == "join" and request_id:
         req = store.get(request_id)
-        if req is None or req.status == "완료":
-            await interaction.followup.send(
-                "이미 완료됐거나 사라진 요청이라 참가할 수 없어요.",
-                ephemeral=True,
-            )
+        blocked = join_block_message(req)
+        if blocked:
+            await interaction.followup.send(blocked, ephemeral=True)
             return
+        assert req is not None
         join_raid = req.raid
         join_difficulty = req.difficulty
 
@@ -840,14 +1053,8 @@ async def post_request_message(
             category_tag = discord.utils.get(forum.available_tags, name=request.category)
             if category_tag:
                 applied_tags.append(category_tag)
-        title = f"[{request.difficulty}]"
-        if request.skill_level:
-            title += f" {request.skill_level}"
-        title += f" {request.raid}"
-        if request.candidate_slots:
-            title += f" · {request.candidate_slots[0]}"
         result = await forum.create_thread(
-            name=title[:100],
+            name=request_thread_title(request),
             embed=embed,
             view=request_view,
             applied_tags=applied_tags,
@@ -865,9 +1072,14 @@ async def refresh_request_message(client: discord.Client, req: PartyRequest) -> 
     try:
         channel = client.get_channel(req.channel_id) or await client.fetch_channel(req.channel_id)
         msg = await channel.fetch_message(req.message_id)  # type: ignore[union-attr]
-        # 모집중이면 버튼이 계속 필요하고, 완료됐으면 더 이상 조작할 게 없어서 버튼을 없앱니다.
-        refreshed_view = RequestView(req.id, category=req.category) if req.status == "모집중" else None
+        # 모집중·모집마감이면 버튼이 계속 필요하고, 완료됐으면 더 이상 조작할 게 없어서 버튼을 없앱니다.
+        refreshed_view = request_view_for(req) if is_active_status(req.status) else None
         await msg.edit(embed=embeds.request_embed(req), view=refreshed_view)
+        if isinstance(channel, discord.Thread):
+            parent = channel.parent
+            new_title = request_thread_title(req)
+            if isinstance(parent, discord.ForumChannel) and channel.name != new_title:
+                await channel.edit(name=new_title)
     except (discord.NotFound, discord.Forbidden, discord.HTTPException):
         pass
 
@@ -1075,7 +1287,7 @@ async def publish_request(
         )
         return
 
-    request_view = RequestView(request.id, category=request.category)
+    request_view = RequestView(request.id, category=request.category, status=request.status)
     try:
         sent, channel_id = await post_request_message(target_channel, request, request_view)
     except discord.Forbidden:
@@ -1164,14 +1376,11 @@ async def handle_join_role_click(interaction: discord.Interaction, request_id: s
     """딜러 참가 / 서포터 참가 버튼의 공통 처리. 역할은 버튼으로 이미 정해졌으니
     직업만 고르면 되는 선택 메뉴를 띄웁니다."""
     req = store.get(request_id)
-    if req is None:
-        await interaction.response.send_message("요청 정보를 찾을 수 없어요.", ephemeral=True)
+    blocked = join_block_message(req)
+    if blocked:
+        await interaction.response.send_message(blocked, ephemeral=True)
         return
-    if req.status == "완료":
-        await interaction.response.send_message(
-            f"이미 완료된 {req.category}{josa(req.category, '이라', '라')} 참가할 수 없어요.", ephemeral=True
-        )
-        return
+    assert req is not None
     if interaction.user.id == req.requester_id:
         await interaction.response.send_message("본인이 등록한 요청이라 참가가 필요 없어요.", ephemeral=True)
         return
@@ -1229,7 +1438,7 @@ async def handle_join_role_click(interaction: discord.Interaction, request_id: s
     )
 
 
-async def handle_leave_click(interaction: discord.Interaction, request_id: str, current_view: discord.ui.View) -> None:
+async def handle_leave_click(interaction: discord.Interaction, request_id: str) -> None:
     """참가 취소 버튼 처리."""
     req = store.get(request_id)
     if req is None:
@@ -1249,38 +1458,169 @@ async def handle_leave_click(interaction: discord.Interaction, request_id: str, 
     req.participant_characters.pop(uid, None)
     req.participant_item_levels.pop(uid, None)
     store.update(req)
-    await interaction.response.edit_message(embed=embeds.request_embed(req), view=current_view)
+    await interaction.response.edit_message(
+        embed=embeds.request_embed(req), view=request_view_for(req)
+    )
+
+
+class EditRequestModal(discord.ui.Modal):
+    def __init__(self, req: PartyRequest) -> None:
+        super().__init__(title="모집글 수정")
+        self.request_id = req.id
+        dates_text, times_text, note = edit_prefill_fields(req)
+        self.dates_input = discord.ui.TextInput(
+            label="날짜",
+            placeholder="예: 12월 21일 (월)",
+            default=dates_text[:400] or None,
+            style=discord.TextStyle.paragraph,
+            max_length=400,
+        )
+        self.time_input = discord.ui.TextInput(
+            label="시간",
+            placeholder="예: 21:00 또는 날짜마다 한 줄",
+            default=times_text[:300] or None,
+            style=discord.TextStyle.paragraph,
+            max_length=300,
+        )
+        self.note_input = discord.ui.TextInput(
+            label="메모",
+            placeholder="선택 사항",
+            default=note[:400] or None,
+            style=discord.TextStyle.paragraph,
+            required=False,
+            max_length=400,
+        )
+        self.add_item(self.dates_input)
+        self.add_item(self.time_input)
+        self.add_item(self.note_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        req = store.get(self.request_id)
+        if req is None:
+            await interaction.response.send_message("요청 정보를 찾을 수 없어요.", ephemeral=True)
+            return
+        if interaction.user.id != req.requester_id:
+            await interaction.response.send_message(
+                "❌ 공격대 생성자만 수정할 수 있어요.", ephemeral=True
+            )
+            return
+        if req.status == STATUS_DONE:
+            await interaction.response.send_message(
+                "이미 완료된 글은 수정할 수 없어요.", ephemeral=True
+            )
+            return
+
+        result = apply_request_edit(
+            req,
+            self.dates_input.value,
+            self.time_input.value,
+            self.note_input.value or "",
+        )
+        if isinstance(result, str):
+            await interaction.response.send_message(f"❌ {result}", ephemeral=True)
+            return
+
+        req.candidate_slots, req.note = result
+        store.update(req)
+        await interaction.response.defer(ephemeral=True)
+        await refresh_request_message(interaction.client, req)
+        await interaction.followup.send("✅ 모집글을 수정했어요.", ephemeral=True)
 
 
 class RequestView(discord.ui.View):
-    """모집중인 요청 1건당 하나씩 생성되는 View. custom_id에 request_id를 포함시켜
+    """모집중·모집마감 요청 1건당 하나씩 생성되는 View. custom_id에 request_id를 포함시켜
     봇이 재시작되어도 (on_ready에서 재등록하면) 버튼이 계속 동작합니다. {category} 완료 버튼은
     공격대 생성자만 누를 수 있고, 누르면 이 게시물엔 더 이상 버튼이 남지 않습니다."""
 
-    def __init__(self, request_id: str, category: str = "레이드") -> None:
+    def __init__(self, request_id: str, category: str = "레이드", status: str | None = None) -> None:
         super().__init__(timeout=None)
         self.request_id = request_id
+        req = store.get(request_id)
+        if status is None:
+            status = req.status if req is not None else STATUS_OPEN
+        if req is not None and req.category:
+            category = req.category
         self.category = category
+        self.status = status
+        closed = status == STATUS_CLOSED
         self.join_dealer_button.custom_id = f"schoolparty:join_dealer:{request_id}"
         self.join_support_button.custom_id = f"schoolparty:join_support:{request_id}"
         self.leave_button.custom_id = f"schoolparty:leave:{request_id}"
+        self.edit_button.custom_id = f"schoolparty:edit:{request_id}"
+        self.close_button.custom_id = f"schoolparty:toggle_close:{request_id}"
         self.complete_button.custom_id = f"schoolparty:complete:{request_id}"
         self.complete_button.label = f"{category} 완료"
         self.delete_button.custom_id = f"schoolparty:delete:{request_id}"
+        self.join_dealer_button.disabled = closed
+        self.join_support_button.disabled = closed
+        if closed:
+            self.close_button.label = "모집 재개"
+            self.close_button.emoji = "🔓"
+        else:
+            self.close_button.label = "모집 마감"
+            self.close_button.emoji = "🔒"
 
-    @discord.ui.button(label="딜러 참가", emoji="⚔️", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="딜러 참가", emoji="⚔️", style=discord.ButtonStyle.primary, row=0)
     async def join_dealer_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await handle_join_role_click(interaction, self.request_id, "딜러")
 
-    @discord.ui.button(label="서포터 참가", emoji="🛡️", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="서포터 참가", emoji="🛡️", style=discord.ButtonStyle.success, row=0)
     async def join_support_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await handle_join_role_click(interaction, self.request_id, "서포터")
 
-    @discord.ui.button(label="참가 취소", emoji="🚪", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="참가 취소", emoji="🚪", style=discord.ButtonStyle.secondary, row=0)
     async def leave_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await handle_leave_click(interaction, self.request_id, self)
+        await handle_leave_click(interaction, self.request_id)
 
-    @discord.ui.button(label="레이드 완료", emoji="🏁", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="수정", emoji="✏️", style=discord.ButtonStyle.secondary, row=1)
+    async def edit_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        req = store.get(self.request_id)
+        if req is None:
+            await interaction.response.send_message("요청 정보를 찾을 수 없어요.", ephemeral=True)
+            return
+        if interaction.user.id != req.requester_id:
+            await interaction.response.send_message(
+                "❌ 공격대 생성자만 수정할 수 있어요.", ephemeral=True
+            )
+            return
+        if req.status == STATUS_DONE:
+            await interaction.response.send_message(
+                "이미 완료된 글은 수정할 수 없어요.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(EditRequestModal(req))
+
+    @discord.ui.button(label="모집 마감", emoji="🔒", style=discord.ButtonStyle.secondary, row=1)
+    async def close_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        req = store.get(self.request_id)
+        if req is None:
+            await interaction.response.send_message("요청 정보를 찾을 수 없어요.", ephemeral=True)
+            return
+        if interaction.user.id != req.requester_id:
+            await interaction.response.send_message(
+                "❌ 공격대 생성자만 모집 마감/재개를 할 수 있어요.", ephemeral=True
+            )
+            return
+        next_status = toggle_recruit_status(req.status)
+        if next_status is None:
+            await interaction.response.send_message(
+                f"이미 완료 처리된 {req.category}{josa(req.category, '이에요', '예요')}.",
+                ephemeral=True,
+            )
+            return
+
+        req.status = next_status
+        store.update(req)
+        await interaction.response.edit_message(
+            embed=embeds.request_embed(req), view=request_view_for(req)
+        )
+        if next_status == STATUS_CLOSED:
+            confirm = "🔒 모집을 마감했어요."
+        else:
+            confirm = "🔓 모집을 다시 열었어요."
+        await interaction.followup.send(confirm, ephemeral=True)
+
+    @discord.ui.button(label="레이드 완료", emoji="🏁", style=discord.ButtonStyle.danger, row=1)
     async def complete_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         req = store.get(self.request_id)
         if req is None:
@@ -1291,13 +1631,13 @@ class RequestView(discord.ui.View):
                 f"❌ 공격대 생성자만 {req.category} 완료 처리를 할 수 있어요.", ephemeral=True
             )
             return
-        if req.status == "완료":
+        if req.status == STATUS_DONE:
             await interaction.response.send_message(
                 f"이미 완료 처리된 {req.category}{josa(req.category, '이에요', '예요')}.", ephemeral=True
             )
             return
 
-        req.status = "완료"
+        req.status = STATUS_DONE
         req.decided_by_id = interaction.user.id
         req.completed_at = datetime.now(config.KST).isoformat(timespec="seconds")
         store.update(req)
@@ -1315,7 +1655,7 @@ class RequestView(discord.ui.View):
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
 
-    @discord.ui.button(label="삭제", emoji="🗑️", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="삭제", emoji="🗑️", style=discord.ButtonStyle.secondary, row=1)
     async def delete_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         req = store.get(self.request_id)
         if req is None:
@@ -1323,10 +1663,10 @@ class RequestView(discord.ui.View):
             return
         if interaction.user.id != req.requester_id:
             await interaction.response.send_message(
-                f"❌ 공격대 생성자만 삭제할 수 있어요.", ephemeral=True
+                "❌ 공격대 생성자만 삭제할 수 있어요.", ephemeral=True
             )
             return
-        if req.status == "완료":
+        if req.status == STATUS_DONE:
             await interaction.response.send_message(
                 "이미 완료된 글은 여기서 지우지 않아요.", ephemeral=True
             )
@@ -1361,11 +1701,12 @@ async def finish_join_with_character(
         await interaction.response.defer()
 
     req = store.get(request_id)
-    if req is None or req.status == "완료":
+    blocked = join_block_message(req)
+    if blocked:
         for item in select_view.children:
             item.disabled = True
         await interaction.edit_original_response(
-            content="이미 완료됐거나 사라진 요청이라 참가할 수 없어요.",
+            content=blocked,
             view=select_view,
         )
         return
@@ -1492,13 +1833,11 @@ class JoinClassOnlySelect(discord.ui.Select):
 
         req = store.get(view.request_id)
 
-        # 모집중일 때만 참가할 수 있으므로, 완료됐거나 사라진 경우만 막습니다.
-        if req is None or req.status == "완료":
+        blocked = join_block_message(req)
+        if blocked:
             for item in view.children:
                 item.disabled = True
-            await interaction.edit_original_response(
-                content="이미 완료됐거나 사라진 요청이라 참가할 수 없어요.", view=view
-            )
+            await interaction.edit_original_response(content=blocked, view=view)
             return
 
         # 선택 메뉴가 떠 있는 동안 다른 사람이 먼저 정원을 채웠을 수도 있으니 다시 확인합니다.
