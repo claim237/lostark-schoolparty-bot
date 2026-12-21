@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import discord
@@ -58,6 +59,34 @@ async def _stop_guild_audio(guild_id: int) -> None:
 
 tts_manager = TtsManager(play_fn=_play_guild_audio, stop_play_fn=_stop_guild_audio)
 
+VOICE_CONNECT_TIMEOUT = 15.0
+VOICE_JOIN_FAILED = "음성 채널에 들어가지 못했어요. 잠시 뒤 다시 시도해주세요."
+VOICE_JOIN_TIMEOUT = "음성 채널 연결이 시간 초과됐어요. 잠시 뒤 /입장 을 다시 실행해주세요."
+
+
+async def _force_disconnect_voice(guild: discord.Guild) -> None:
+    voice_client = guild.voice_client
+    if voice_client is None:
+        return
+    try:
+        await voice_client.disconnect(force=True)
+    except Exception:
+        log.exception("음성 연결 정리에 실패했습니다.")
+
+
+async def _ensure_guild_voice(guild: discord.Guild, voice_channel: discord.abc.Connectable) -> None:
+    current = guild.voice_client
+    if current is not None and current.is_connected():
+        if current.channel != voice_channel:
+            await current.move_to(voice_channel, timeout=VOICE_CONNECT_TIMEOUT)
+    else:
+        if current is not None:
+            await current.disconnect(force=True)
+        await voice_channel.connect(timeout=VOICE_CONNECT_TIMEOUT)
+    voice_client = guild.voice_client
+    if voice_client is None or not voice_client.is_connected():
+        raise discord.ClientException("음성 채널 연결이 완료되지 않았습니다.")
+
 
 @bot.event
 async def on_ready() -> None:
@@ -110,7 +139,7 @@ async def on_voice_state_update(
         elif tts_manager.is_bound(guild.id):
             tts_manager.update_voice_channel(guild.id, after.channel.id)
         return
-    if voice_client is None or voice_client.channel is None:
+    if voice_client is None or voice_client.channel is None or not voice_client.is_connected():
         return
     humans = [m for m in voice_client.channel.members if not m.bot]
     if humans:
@@ -320,20 +349,23 @@ async def tts_join(interaction: discord.Interaction) -> None:
 
     await interaction.response.defer(ephemeral=True)
     try:
-        current = interaction.guild.voice_client
-        if current is None:
-            await voice_channel.connect()
-        elif current.channel != voice_channel:
-            await current.move_to(voice_channel)
+        await _ensure_guild_voice(interaction.guild, voice_channel)
     except discord.Forbidden:
+        await _force_disconnect_voice(interaction.guild)
         await interaction.followup.send(
             "음성 채널에 들어갈 권한이 없어요. 봇에게 연결·말하기 권한을 주세요.",
             ephemeral=True,
         )
         return
-    except discord.ClientException:
+    except asyncio.TimeoutError:
+        log.exception("음성 채널 입장 시간이 초과됐습니다.")
+        await _force_disconnect_voice(interaction.guild)
+        await interaction.followup.send(VOICE_JOIN_TIMEOUT, ephemeral=True)
+        return
+    except Exception:
         log.exception("음성 채널 입장에 실패했습니다.")
-        await interaction.followup.send("음성 채널에 들어가지 못했어요. 잠시 뒤 다시 시도해주세요.", ephemeral=True)
+        await _force_disconnect_voice(interaction.guild)
+        await interaction.followup.send(VOICE_JOIN_FAILED, ephemeral=True)
         return
 
     tts_manager.bind(interaction.guild.id, interaction.channel_id, voice_channel.id)

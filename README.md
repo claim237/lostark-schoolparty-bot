@@ -77,6 +77,7 @@ python bot.py
 - 음성 채널에 봇만 남으면 대기열을 비우고 자동으로 나갑니다.
 - 사람 목소리는 `edge-tts`, 기본 목소리는 `gTTS`를 씁니다. 한쪽이 실패하면 다른 쪽으로 한 번 대체합니다.
 - 목소리 설정은 `DATA_FILE`과 같은 폴더의 `tts_prefs.json`에 저장됩니다. 도커에서는 `/data/tts_prefs.json`입니다.
+- 음성 채널 입장은 Discord DAVE 암호화가 필요합니다. `discord.py` 2.7.1과 `davey` 0.1.7을 설치해야 하며, `davey` 0.2 이상은 쓰지 않습니다.
 
 ## 레이드 / 난이도 수정하기
 
