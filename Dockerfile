@@ -8,6 +8,11 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# 음성 채널 TTS 재생에 ffmpeg가 필요합니다. non-root 사용자로 바꾸기 전에 설치합니다.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
 # 의존성을 먼저 복사해서 캐시를 살립니다 (코드만 고쳤을 때 재설치 안 함)
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
